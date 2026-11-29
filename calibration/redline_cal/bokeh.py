@@ -35,6 +35,17 @@ source for every number marked [PLAN]; the rest is marked [ESTIMATE] with the re
    the radius in the uncertain band around a depth edge is re-estimated from the certain pixels on the same side of
    the image edge, q = GF(c p) / GF(c) (blended to plain GF(p) where GF(c) < 0.05..0.2), which moves the soft,
    up-sampled depth edge onto the image edge (hair, glasses frames).
+   B33.1 (device run 2026-11-29, a small object at ~0.2 m, no person):
+   - in-focus band: the app may pass focus_band_d (diopters, the phone's own depth of field at close range); the
+     defocus |D_s - D| is reduced by it before the CoC (0 = the model above);
+   - behind sources at the subject's edge (behind_exclusion, behind_sources): working cells within 2 gr cells of a sharp
+     subject cell (|rho| < 1 px, at the focus depth or nearer) that are 0.1 farther or blurred >= 3 px feed the behind
+     layers the clean background's local mean (8 x 8-cell blocks, nearest block) instead of their own colour, keeping
+     their coverage: the soft depth edge labelled the subject's rim as background and the large disc spread it into a
+     dark band around the subject;
+   - full-resolution edge refinement for a subject that is not a person (refine_edges): in 32 x 32 tiles at the
+     in-focus boundary, the colour guided filter on the full-res guide moves the boundary onto the image edge within
+     2 working cells, without the sharp region receding.
 
 3. Kernel [PLAN 19.5]: 9 rounded blades (one vertex up). Boundary radius
        R(theta) = r (1 - beta (1 - cos(pi/9) / cos(phi))),  phi = ((theta - pi/2) mod 2pi/9) - pi/9,
@@ -485,6 +496,9 @@ class Params:
     work_max: int = WORK_MAX
     confidence: float = 1.0
     refine: bool = True  # guided filter (off only for tests)
+    # B33.1: half-width (diopters) of the in-focus band around the focus depth: the defocus |D_s - D| is reduced by it
+    # (0 = none, the B31 model). The app passes the phone's own depth of field at close range only.
+    focus_band_d: float = 0.0
 
 
 @dataclass
@@ -564,7 +578,10 @@ def radius_map(depth: np.ndarray, mask: np.ndarray | None, enc: np.ndarray, p: P
     dd = np.maximum(d_s + a * (rw - r_f), 0.0)
     f = p.focal_mm
     base = f * f / (p.aperture * (p.focus_m * 1000.0 - f))
-    b = base * (d_s - dd) / d_s * phone_factor(p.aperture, p.phone_n)
+    dsd = d_s - dd
+    if p.focus_band_d > 0.0:
+        dsd = np.sign(dsd) * np.maximum(np.abs(dsd) - p.focus_band_d, 0.0)
+    b = base * dsd / d_s * phone_factor(p.aperture, p.phone_n)
     cap = p.max_coc * w / 2.0
     rho = np.clip(b / FF_WIDTH_MM * w / 2.0, -cap, cap)
     on_person = False
@@ -590,8 +607,109 @@ def radius_map(depth: np.ndarray, mask: np.ndarray | None, enc: np.ndarray, p: P
         t = smoothstep(CERT_LO, CERT_HI, q_c)
         q = t * q_cp / np.maximum(q_c, CERT_LO) + (1.0 - t) * q_p
         rho = np.clip(q * cap, -cap, cap)
-    info = dict(r_f=r_f, r_bg=r_bg, scale=a, d_far=d_far, cap=cap, work=(ww, hh), on_person=on_person, gf_r=gr)
+    info = dict(r_f=r_f, r_bg=r_bg, scale=a, d_far=d_far, cap=cap, work=(ww, hh), on_person=on_person, gf_r=gr, fw=fw)
+    info["excl"], info["clean"] = behind_exclusion(rho, rw, r_f, gr) if p.refine else (None, None)
     return rho, info
+
+
+EXCL_SHARP = 1.0  # B33.1: |radius| (px) below which a working cell is part of the sharp subject
+EXCL_BLUR = 3.0  # B33.1: a behind cell this blurred (px) next to the sharp subject is excluded whatever its depth step
+EXCL_BLOCK = 8  # B33.1: working cells per side of a block of the excluded sources' background fill
+EXCL_STEP = 0.1  # B33.1: relative-depth step between the sharp subject and a behind source for the source to be dropped
+
+
+def behind_exclusion(rho: np.ndarray, rw: np.ndarray, r_f: float, gr: int) -> tuple[np.ndarray, np.ndarray]:
+    """B33.1: working cells whose pixels feed the behind layers background colour instead of their own. The sharp
+    subject F = cells with |rho| < 1 px at the focus depth or nearer (rw >= r_f - 0.1); a behind cell within 2 gr cells
+    (square, two guided-filter windows: the depth edge's own uncertainty) of a subject cell is excluded when it is more
+    than 0.1 farther than that cell or blurred by EXCL_BLUR px or more (a soft depth edge at close range: a small depth
+    step is already a large disc). Such a source is
+    either subject colour the soft depth edge labelled background, or background right at the subject's edge; spread
+    with the background's large disc, it laid a dark band of the subject's colour around it (device run 2026-11-29,
+    a close object on a countertop). The background next to the subject then takes its blur from the background
+    farther out (see behind_sources). Returns (excluded, clean): clean = behind cells with no subject cell within the
+    window, the fill's sources."""
+    from scipy.ndimage import maximum_filter
+
+    e = 2 * gr
+    subj = (np.abs(rho) < EXCL_SHARP) & (rw >= r_f - EXCL_STEP)
+    fd = np.where(subj, rw, -np.inf)
+    near = maximum_filter(fd, size=2 * e + 1, mode="constant", cval=-np.inf)
+    has = np.isfinite(near)
+    excl = (rho >= EXCL_SHARP) & has & ((near - rw > EXCL_STEP) | (rho >= EXCL_BLUR))
+    return excl, (rho >= EXCL_SHARP) & ~has
+
+
+def behind_sources(x: np.ndarray, clean: np.ndarray | None, excl: np.ndarray | None, excl_full: np.ndarray, fw: int) -> np.ndarray:
+    """B33.1: the linear colour the behind layers gather: an excluded pixel (behind_exclusion) takes the background's
+    local mean, so it keeps its coverage (no alpha hole: the colour lanes stay normalised alike) but carries background,
+    not subject, colour. Blocks of 8 x 8 working cells hold the mean of their clean behind cells' means (rho >= 1 px, not
+    near a subject; behind_exclusion); a block where under half of its cells are clean (a lone speckle at the clean
+    region's rim) takes the nearest block that is clean (nearest_fill); an excluded cell takes its block's.
+    (A per-cell nearest fill made hard-edged patches out of a fine texture, and the CA lanes' different footprints showed
+    them as chroma at the seam.) Without a clean cell the pixels keep their own colour."""
+    if excl is None or not excl.any() or not clean.any():
+        return x
+    xm = box_down(x, fw)
+    c = clean[..., None].astype(np.float64)
+    cells = box_sum(np.concatenate([xm * c, c, np.ones_like(c)], axis=2), EXCL_BLOCK)
+    cells[..., 3] = np.where(2 * cells[..., 3] >= cells[..., 4], cells[..., 3], 0.0)  # at least half its cells clean
+    if not (cells[..., 3] > 0).any():
+        return x
+    fill = nearest_fill(cells)
+    h, w = excl_full.shape
+    fill_full = np.repeat(np.repeat(fill, EXCL_BLOCK * fw, 0), EXCL_BLOCK * fw, 1)[:h, :w]
+    return np.where(excl_full[..., None], fill_full, x)
+
+
+EDGE_TILE = 32
+EDGE_R_CELLS = 2  # B33.1: the full-res refinement's window radius in working cells
+EDGE_S = (0.3, 0.7)  # B33.1: GF(in-focus indicator) over which a pixel goes from blurred to in focus
+
+
+def refine_edges(enc: np.ndarray, rho_q: np.ndarray, info: dict) -> np.ndarray:
+    """B33.1: full-resolution edge refinement of the in-focus boundary for a subject that is not a person (no matte).
+    rho_q: the full-res radius in 1/64 px (int). Tiles of 32 x 32 holding both a pixel under 1 px and one of 2 px or
+    more, plus their 8 neighbours, are re-estimated with the colour guided filter on the full-res encoded guide (radius
+    EDGE_R_CELLS x fw px, at least 2; eps as the working grid's) on two inputs: the in-focus indicator m (|rho| < 1 px)
+    and the blurred pixels' p = rho / cap (0 on the in-focus ones). With M = GF(m) and s = smoothstep(0.3, 0.7, M), a
+    pixel's radius becomes (1 - s) x its own (blurred pixel), or (1 - s) x GF(p) / (1 - M) (in-focus pixel: the blurred
+    neighbours' radius, blended back to its own where 1 - M < 0.05..0.2 as on the working grid). So the boundary moves
+    onto the full-res image edge within the window and is smoothed where the guide is flat, without the sharp region
+    receding (a plain filter of the radius spreads a large blur into it). The working grid follows the image edge to a
+    cell (3-4 px on the phone); its bilinear up-sample and the noisy radius around 1 px made a chunky, ragged boundary
+    on a low-contrast edge (device run 2026-11-29)."""
+    h, w = rho_q.shape
+    cap = info["cap"]
+    qmax = info["qmax"]
+    th, tw = -(-h // EDGE_TILE), -(-w // EDGE_TILE)
+    a = np.abs(rho_q)
+    big = np.full((th * EDGE_TILE, tw * EDGE_TILE), -1)
+    small = np.full((th * EDGE_TILE, tw * EDGE_TILE), 1 << 30)
+    big[:h, :w] = a
+    small[:h, :w] = a
+    tmax = big.reshape(th, EDGE_TILE, tw, EDGE_TILE).max(axis=(1, 3))
+    tmin = small.reshape(th, EDGE_TILE, tw, EDGE_TILE).min(axis=(1, 3))
+    band = (tmin < 64) & (tmax >= 128)
+    if not band.any():
+        return rho_q
+    padded = np.pad(band, 1)
+    sel = np.zeros_like(band)
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            sel |= padded[dy:dy + th, dx:dx + tw]
+    rr = max(2, EDGE_R_CELLS * info["fw"])
+    m = (a < 64).astype(np.float64)
+    pb = np.where(a < 64, 0.0, rho_q / 64.0 / cap)
+    mq, aq = guided_filter(enc.astype(np.float64), [m, pb], rr, GF_EPS)
+    s = smoothstep(EDGE_S[0], EDGE_S[1], mq)
+    rest = 1.0 - mq
+    t = smoothstep(CERT_LO, CERT_HI, rest)
+    est = np.where(a < 64, t * aq / np.maximum(rest, CERT_LO) + (1.0 - t) * rho_q / 64.0 / cap, rho_q / 64.0 / cap)
+    new = np.floor(np.clip((1.0 - s) * est * cap * 64.0, -qmax, qmax) + 0.5)
+    selp = np.repeat(np.repeat(sel, EDGE_TILE, 0), EDGE_TILE, 1)[:h, :w]
+    info["edge_tiles"] = int(sel.sum())
+    return np.where(selp, new, rho_q)
 
 
 def layer_weights(rho: np.ndarray, kmax: int, ca: bool) -> tuple[np.ndarray, np.ndarray]:
@@ -658,22 +776,32 @@ def render(enc: np.ndarray, depth: np.ndarray, mask: np.ndarray | None, tone: To
         return Result(False, f"phone depth of field (f/{p.phone_n:g} equivalent) already as deep as f/{p.aperture:g}")
     h, w = enc.shape[:2]
     rho_w, info = radius_map(depth, mask, enc, p)
-    rho = np.clip(np.floor(resize_bilinear(rho_w, w, h) * 64.0 + 0.5), -32767, 32767) / 64.0  # int16, 1/64 px
+    info["qmax"] = int(np.minimum(np.floor(np.abs(rho_w).astype(np.float32).astype(np.float64) * 64.0 + 0.5), 32766).max()) + 1
+    rho_q = np.clip(np.floor(resize_bilinear(rho_w, w, h) * 64.0 + 0.5), -info["qmax"], info["qmax"])  # int16, 1/64 px
+    info["edge_tiles"] = 0
+    if p.refine and not info["on_person"]:
+        rho_q = refine_edges(enc, rho_q, info)
+    rho = rho_q / 64.0
     cap = info["cap"]
+    excl = info["excl"]
+    excl_full = (np.repeat(np.repeat(excl, info["fw"], 0), info["fw"], 1)[:h, :w] if excl is not None
+                 else np.zeros((h, w), bool))
     kmax = ladder_max(cap)
     ca = ca_active(p.focal_mm, p.aperture)
     beta = blade_beta(p.aperture)
     x = linearise(enc.astype(np.float64), tone, gain_log2)
     w0, wts = layer_weights(rho, kmax, ca)
+    x_behind = behind_sources(x, info["clean"], excl, excl_full, info["fw"])
     # premultiplied rgb, then one alpha per colour lane (r, g, b)
     acc = {1: np.zeros((h, w, 6)), -1: np.zeros((h, w, 6))}
     for side in (1, -1):
         sel = (rho > 0) if side > 0 else (rho < 0)
+        src = x_behind if side > 0 else x
         for kk in range(1, kmax + 1):
             wk = np.where(sel[..., None], wts[kk][..., :3], 0.0)
             if not wk.any():
                 continue
-            lay = np.concatenate([wk * x, wk], axis=2)
+            lay = np.concatenate([wk * src, wk], axis=2)
             rk = ladder_radius(kk)
             q = level_of(rk)
             lv = box_down(lay, q)
@@ -702,7 +830,7 @@ def render(enc: np.ndarray, depth: np.ndarray, mask: np.ndarray | None, tone: To
     keep = (w0 >= 1.0) & (af.max(axis=2) < 1e-6)
     res = np.where(keep[..., None], enc, res)
     info.update(kmax=kmax, ca=ca, beta=beta, phone_factor=k_phone, max_radius=float(np.abs(rho).max()),
-                front=bool(front.any()))
+                front=bool(front.any()), excluded=int(excl_full.sum()))
     return Result(True, "", res, rho, info)
 
 

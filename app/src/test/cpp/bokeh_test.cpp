@@ -649,9 +649,9 @@ void timing(int w, int h) {
                         w, h, c.focal, static_cast<double>(c.n), static_cast<double>(c.s), threads, hw, st.totalMs, st.mapMs, st.levelsMs,
                         st.bandsMs, st.fillMs, st.gatherMs, st.compositeMs, static_cast<double>(st.maxRadius), st.layers, st.peakBytes / 1e6);
             std::printf("  stages: guide %.0f guided filter %.0f upsample+masks %.0f invert %.0f rear %.0f lin %.0f tone %.0f gain %.0f "
-                        "store %.0f (front %d, regions %d)\n",
+                        "store %.0f excl %.0f edge %.0f (front %d, regions %d, excluded %d, edge tiles %d)\n",
                         st.guideMs, st.guidedMs, st.upsampleMs, st.invertMs, st.rearMs, st.linMs, st.toneMs, st.gainMs, st.storeMs,
-                        st.front ? 1 : 0, st.regions);
+                        st.exclMs, st.edgeMs, st.front ? 1 : 0, st.regions, st.excludedCells, st.edgeTiles);
             check(st.totalMs < 60000, "timing sane");
         }
     }

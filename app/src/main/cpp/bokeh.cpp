@@ -52,6 +52,12 @@ constexpr int kInvPoints = 1024;
 constexpr int kMaxThreads = 8;
 constexpr int kRearQ = 8;
 constexpr double kRearEdgeLo = 0.02, kRearEdgeHi = 0.1, kRearNear = 0.25;
+// B33.1: behind sources at the sharp subject's edge (behind_exclusion in the reference) and the full-res edge refinement
+constexpr double kExclSharp = 1.0, kExclStep = 0.1;
+constexpr int kExclBlock = 8;
+constexpr double kExclBlur = 3.0;
+constexpr int kEdgeRCells = 2;
+constexpr double kEdgeSLo = 0.3, kEdgeSHi = 0.7;
 constexpr double kPi = 3.14159265358979323846;
 constexpr float kLuma[3] = {0.2126729f, 0.7151522f, 0.0721750f};
 
@@ -762,7 +768,7 @@ struct Still {
 };
 
 std::string radiusMapImpl(const Still& im, const BokehDepth& d, const BokehParams& p, std::vector<float>& map, int& ww, int& hh,
-                          BokehStats& st, Exec& ex) {
+                          BokehStats& st, Exec& ex, std::vector<unsigned char>* excl = nullptr) {
     const int w = im.w, h = im.h;
     const int fw = std::max(1, (std::max(w, h) + p.workMax - 1) / p.workMax);
     ww = (w + fw - 1) / fw;
@@ -830,7 +836,10 @@ std::string radiusMapImpl(const Still& im, const BokehDepth& d, const BokehParam
     std::vector<double> rho(static_cast<std::size_t>(ww) * hh);
     for (std::size_t i = 0; i < rho.size(); ++i) {
         const double dd = std::max(ds + a * (rw[i] - rf), 0.0);
-        const double b = base * (ds - dd) / ds * kp;
+        double dsd = ds - dd;
+        // B33.1: the in-focus band (the phone's own depth of field at close range) comes off the defocus
+        if (p.focusBandD > 0.0f) dsd = std::copysign(std::max(std::fabs(dsd) - static_cast<double>(p.focusBandD), 0.0), dsd);
+        const double b = base * dsd / ds * kp;
         rho[i] = std::min(std::max(b / kFfWidthMm * w / 2.0, -cap), cap);
     }
     st.onPerson = false;
@@ -962,6 +971,63 @@ std::string radiusMapImpl(const Still& im, const BokehDepth& d, const BokehParam
         st.guidedMs = msSince(tgf);
     }
     for (std::size_t i = 0; i < rho.size(); ++i) mx = std::max(mx, std::fabs(map[i]));
+    if (excl != nullptr && p.refine) {
+        // B33.1 (behind_exclusion in the reference): behind cells within 2 gr cells of a sharp subject cell more than
+        // kExclStep nearer than themselves, or blurred by kExclBlur px or more, take the background fill's colour (1); behind cells with no subject cell
+        // within that window are the fill's sources (2). Separable square max filter of the subject's depth, rows in
+        // parallel (a running window over a monotone deque per row / column).
+        const auto tx = Clock::now();
+        const int e = 2 * gr;
+        const float neg = -1e30f;
+        std::vector<float> fd(map.size()), tmpm(map.size());
+        bool anySubj = false;
+        for (std::size_t i = 0; i < map.size(); ++i) {
+            const bool s = std::fabs(map[i]) < kExclSharp && rw[i] >= rf - kExclStep;
+            fd[i] = s ? rw[i] : neg;
+            anySubj = anySubj || s;
+        }
+        excl->assign(map.size(), 0);
+        // the max of v[0..n) over [i - e, i + e] (clamped), strided
+        const auto slideMax = [e](const float* v, std::ptrdiff_t stride, int n, float* o, std::vector<int>& dq) {
+            dq.clear();
+            std::size_t head = 0;
+            int next = 0;
+            for (int i = 0; i < n; ++i) {
+                for (; next < n && next <= i + e; ++next) {
+                    while (dq.size() > head && v[dq.back() * stride] <= v[next * stride]) dq.pop_back();
+                    dq.push_back(next);
+                }
+                while (dq[head] < i - e) ++head;
+                o[i * stride] = v[dq[head] * stride];
+            }
+        };
+        int nEx = 0;
+        if (anySubj) {
+            parallelRows(hh, ex, [&](int a, int b) {
+                std::vector<int> dq;
+                for (int y = a; y < b; ++y)
+                    slideMax(fd.data() + static_cast<std::size_t>(y) * ww, 1, ww, tmpm.data() + static_cast<std::size_t>(y) * ww, dq);
+            });
+            parallelRows(ww, ex, [&](int a, int b) {
+                std::vector<int> dq;
+                for (int x = a; x < b; ++x) slideMax(tmpm.data() + x, ww, hh, fd.data() + x, dq);
+            });
+            for (std::size_t i = 0; i < map.size(); ++i) {
+                const float m = fd[i];
+                if (map[i] >= kExclSharp && m > neg && (static_cast<double>(m) - rw[i] > kExclStep || map[i] >= kExclBlur)) {
+                    (*excl)[i] = 1;
+                    ++nEx;
+                } else if (map[i] >= kExclSharp && !(m > neg)) {
+                    (*excl)[i] = 2;
+                }
+            }
+        } else {
+            for (std::size_t i = 0; i < map.size(); ++i)
+                if (map[i] >= kExclSharp) (*excl)[i] = 2;
+        }
+        st.excludedCells = nEx;
+        st.exclMs = msSince(tx);
+    }
     // the guided filter's float maps (3 guide, 9 means/inverse, 4 + 4 box channels, 3 results, certainty) and rho
     st.peakBytes = std::max(st.peakBytes, static_cast<double>(rho.size()) * (24.0 * 4 + 8));
     st.rFocus = static_cast<float>(rf);
@@ -1062,10 +1128,11 @@ public:
 
     std::string run(const BokehDepth& d) {
         const auto t0 = Clock::now();
-        std::string err = radiusMapImpl(im_, d, p_, map_, mw_, mh_, st_, ex_);
+        std::string err = radiusMapImpl(im_, d, p_, map_, mw_, mh_, st_, ex_, &excl_);
         if (!err.empty()) return err;
         w_ = im_.w;
         h_ = im_.h;
+        fw_ = std::max(1, (std::max(w_, h_) + p_.workMax - 1) / p_.workMax);
         kmax_ = ladderMax(st_.capRadius);
         if (kmax_ > 62) return "blur cap too large";
         ca_ = caActive(p_.focalMm, p_.aperture);
@@ -1168,6 +1235,11 @@ public:
         });
         std::vector<float>().swap(map_);
         front_ = anyFront.load();
+        if (p_.refine && !st_.onPerson) {
+            refineEdges(qmax, bitsOf);
+            front_ = false;
+            for (std::uint64_t m : layerMaskF_) front_ = front_ || m != 0;
+        }
         st_.peakBytes = std::max(st_.peakBytes, static_cast<double>(radQ_.size()) * 2);
         st_.upsampleMs = msSince(tu);
         st_.mapMs = msSince(t0);
@@ -1201,6 +1273,11 @@ public:
             gainLut_ = ToneLut([this](float x) { return gainOfLumaExact(x); }, 0);
         }
         st_.invertMs = msSince(ti);
+        if (!excl_.empty()) {
+            const auto tx = Clock::now();
+            exclusionFill();
+            st_.edgeMs += msSince(tx);
+        }
         if (front_) {
             const auto tr = Clock::now();
             rearFill();
@@ -1235,6 +1312,277 @@ public:
     }
 
 private:
+    // B33.1 (refine_edges in the reference): the in-focus boundary of a subject that is not a person re-estimated at full
+    // resolution. Tiles holding both a pixel under 1 px and one of 2 px or more, and their 8 neighbours, get the colour
+    // guided filter on the full-res encoded guide (radius max(2, kEdgeRCells fw), clamped windows) on the in-focus
+    // indicator m and the blurred pixels' p = rho / cap (0 on the in-focus ones): with M = GF(m), s = smoothstep(0.3,
+    // 0.7, M), a blurred pixel keeps (1 - s) x its radius, an in-focus one takes (1 - s) x GF(p) / (1 - M) (blended back
+    // to its own where 1 - M < 0.05..0.2); clamped to +-qmax and re-quantised; the tiles' layer bits are rebuilt. Each
+    // tile is solved on its own region (tile + 2 radii), so tiles run in parallel; results are written once every tile
+    // has read the original radius.
+    void refineEdges(int qmax, const std::vector<std::uint64_t>& bitsOf) {
+        const std::size_t nt = static_cast<std::size_t>(tilesW_) * tilesH_;
+        std::vector<unsigned char> band(nt, 0), sel(nt, 0);
+        parallelRows(tilesH_, ex_, [&](int a, int b) {
+            for (int ty = a; ty < b; ++ty)
+                for (int tx = 0; tx < tilesW_; ++tx) {
+                    int lo = 1 << 30, hi = -1;
+                    for (int y = ty * kTile; y < std::min((ty + 1) * kTile, h_); ++y) {
+                        const std::int16_t* r = radQ_.data() + static_cast<std::size_t>(y) * w_;
+                        for (int x = tx * kTile; x < std::min((tx + 1) * kTile, w_); ++x) {
+                            const int v = std::abs(static_cast<int>(r[x]));
+                            lo = std::min(lo, v);
+                            hi = std::max(hi, v);
+                        }
+                    }
+                    band[static_cast<std::size_t>(ty) * tilesW_ + tx] = lo < 64 && hi >= 128 ? 1 : 0;
+                }
+        });
+        std::vector<int> todo;
+        for (int ty = 0; ty < tilesH_; ++ty)
+            for (int tx = 0; tx < tilesW_; ++tx) {
+                bool s = false;
+                for (int dy = -1; dy <= 1 && !s; ++dy)
+                    for (int dx = -1; dx <= 1 && !s; ++dx) {
+                        const int yy = ty + dy, xx = tx + dx;
+                        if (yy >= 0 && xx >= 0 && yy < tilesH_ && xx < tilesW_ && band[static_cast<std::size_t>(yy) * tilesW_ + xx]) s = true;
+                    }
+                if (s) todo.push_back(ty * tilesW_ + tx);
+            }
+        st_.edgeTiles = static_cast<int>(todo.size());
+        if (todo.empty()) return;
+        const auto te = Clock::now();
+        const int rr = std::max(2, kEdgeRCells * fw_);
+        const double cap = st_.capRadius;
+        std::vector<std::int16_t> out(todo.size() * static_cast<std::size_t>(kTile) * kTile);
+        parallelRows(static_cast<int>(todo.size()), ex_, [&](int ta, int tb) {
+            std::vector<double> sat, sab;
+            std::vector<double> ab;
+            for (int ti = ta; ti < tb; ++ti) {
+                const int tx = todo[static_cast<std::size_t>(ti)] % tilesW_, ty = todo[static_cast<std::size_t>(ti)] / tilesW_;
+                const int x0 = tx * kTile, x1 = std::min(x0 + kTile, w_), y0 = ty * kTile, y1 = std::min(y0 + kTile, h_);
+                // region E (tile + 2 rr) for the moments, M (tile + rr) for a and b
+                const int ex0 = std::max(0, x0 - 2 * rr), ex1 = std::min(w_, x1 + 2 * rr), ey0 = std::max(0, y0 - 2 * rr), ey1 = std::min(h_, y1 + 2 * rr);
+                const int mx0 = std::max(0, x0 - rr), mx1 = std::min(w_, x1 + rr), my0 = std::max(0, y0 - rr), my1 = std::min(h_, y1 + rr);
+                const int ew = ex1 - ex0, eh = ey1 - ey0;
+                constexpr int kC = 17;  // I (3), I I^T (6), m, p, I m (3), I p (3)
+                sat.assign(static_cast<std::size_t>(ew + 1) * (eh + 1) * kC, 0.0);
+                const auto S = [&](int x, int y) { return sat.data() + (static_cast<std::size_t>(y) * (ew + 1) + x) * kC; };
+                for (int y = 0; y < eh; ++y) {
+                    double run[kC] = {};
+                    const std::int16_t* r = radQ_.data() + static_cast<std::size_t>(y + ey0) * w_;
+                    for (int x = 0; x < ew; ++x) {
+                        const double i0 = im_.enc(x + ex0, y + ey0, 0), i1 = im_.enc(x + ex0, y + ey0, 1), i2 = im_.enc(x + ex0, y + ey0, 2);
+                        const int aq = std::abs(static_cast<int>(r[x + ex0]));
+                        const double mv = aq < 64 ? 1.0 : 0.0;
+                        const double pv = aq < 64 ? 0.0 : r[x + ex0] / 64.0 / cap;
+                        const double v[kC] = {i0,      i1,      i2,      i0 * i0, i0 * i1, i0 * i2, i1 * i1, i1 * i2,
+                                              i2 * i2, mv,      pv,      i0 * mv, i1 * mv, i2 * mv, i0 * pv, i1 * pv, i2 * pv};
+                        const double* up = S(x + 1, y);
+                        double* o = S(x + 1, y + 1);
+                        for (int c = 0; c < kC; ++c) {
+                            run[c] += v[c];
+                            o[c] = up[c] + run[c];
+                        }
+                    }
+                }
+                const int mw = mx1 - mx0, mh = my1 - my0;
+                ab.assign(static_cast<std::size_t>(mw) * mh * 8, 0.0);
+                for (int y = my0; y < my1; ++y)
+                    for (int x = mx0; x < mx1; ++x) {
+                        const int wx0 = std::max(0, x - rr) - ex0, wx1 = std::min(w_, x + rr + 1) - ex0;
+                        const int wy0 = std::max(0, y - rr) - ey0, wy1 = std::min(h_, y + rr + 1) - ey0;
+                        const double n = static_cast<double>(wx1 - wx0) * (wy1 - wy0);
+                        double m[kC];
+                        const double *a1 = S(wx1, wy1), *a2 = S(wx0, wy1), *a3 = S(wx1, wy0), *a4 = S(wx0, wy0);
+                        for (int c = 0; c < kC; ++c) m[c] = (a1[c] - a2[c] - a3[c] + a4[c]) / n;
+                        const double a00 = m[3] - m[0] * m[0] + kGfEps, a01 = m[4] - m[0] * m[1], a02 = m[5] - m[0] * m[2];
+                        const double a11 = m[6] - m[1] * m[1] + kGfEps, a12 = m[7] - m[1] * m[2], a22 = m[8] - m[2] * m[2] + kGfEps;
+                        const double c00 = a11 * a22 - a12 * a12, c01 = a02 * a12 - a01 * a22, c02 = a01 * a12 - a02 * a11;
+                        const double c11 = a00 * a22 - a02 * a02, c12 = a01 * a02 - a00 * a12, c22 = a00 * a11 - a01 * a01;
+                        const double det = a00 * c00 + a01 * c01 + a02 * c02;
+                        double* o = ab.data() + (static_cast<std::size_t>(y - my0) * mw + (x - mx0)) * 8;
+                        for (int j = 0; j < 2; ++j) {
+                            const double mp = m[9 + j];
+                            const double v0 = m[11 + 3 * j] - m[0] * mp, v1 = m[12 + 3 * j] - m[1] * mp, v2 = m[13 + 3 * j] - m[2] * mp;
+                            const double k0 = (c00 * v0 + c01 * v1 + c02 * v2) / det;
+                            const double k1 = (c01 * v0 + c11 * v1 + c12 * v2) / det;
+                            const double k2 = (c02 * v0 + c12 * v1 + c22 * v2) / det;
+                            o[4 * j] = k0;
+                            o[4 * j + 1] = k1;
+                            o[4 * j + 2] = k2;
+                            o[4 * j + 3] = mp - (k0 * m[0] + k1 * m[1] + k2 * m[2]);
+                        }
+                    }
+                sab.assign(static_cast<std::size_t>(mw + 1) * (mh + 1) * 8, 0.0);
+                const auto B = [&](int x, int y) { return sab.data() + (static_cast<std::size_t>(y) * (mw + 1) + x) * 8; };
+                for (int y = 0; y < mh; ++y) {
+                    double run[8] = {};
+                    for (int x = 0; x < mw; ++x) {
+                        const double* v = ab.data() + (static_cast<std::size_t>(y) * mw + x) * 8;
+                        const double* up = B(x + 1, y);
+                        double* o = B(x + 1, y + 1);
+                        for (int c = 0; c < 8; ++c) {
+                            run[c] += v[c];
+                            o[c] = up[c] + run[c];
+                        }
+                    }
+                }
+                std::int16_t* dst = out.data() + static_cast<std::size_t>(ti) * kTile * kTile;
+                for (int y = y0; y < y1; ++y)
+                    for (int x = x0; x < x1; ++x) {
+                        const int wx0 = std::max(0, x - rr) - mx0, wx1 = std::min(w_, x + rr + 1) - mx0;
+                        const int wy0 = std::max(0, y - rr) - my0, wy1 = std::min(h_, y + rr + 1) - my0;
+                        const double n = static_cast<double>(wx1 - wx0) * (wy1 - wy0);
+                        const double *a1 = B(wx1, wy1), *a2 = B(wx0, wy1), *a3 = B(wx1, wy0), *a4 = B(wx0, wy0);
+                        double mab[8];
+                        for (int c = 0; c < 8; ++c) mab[c] = (a1[c] - a2[c] - a3[c] + a4[c]) / n;
+                        const double g0 = im_.enc(x, y, 0), g1 = im_.enc(x, y, 1), g2 = im_.enc(x, y, 2);
+                        const double mq = mab[3] + mab[0] * g0 + mab[1] * g1 + mab[2] * g2;
+                        const double aq = mab[7] + mab[4] * g0 + mab[5] * g1 + mab[6] * g2;
+                        const int own = radQ_[static_cast<std::size_t>(y) * w_ + x];
+                        const double pOwn = own / 64.0 / cap;
+                        double est = pOwn;
+                        if (std::abs(own) < 64) {
+                            const double rest = 1.0 - mq;
+                            const double t = smoothstep(kCertLo, kCertHi, rest);
+                            est = t * aq / std::max(rest, kCertLo) + (1.0 - t) * pOwn;
+                        }
+                        const double sv = smoothstep(kEdgeSLo, kEdgeSHi, mq);
+                        const double v = std::min(std::max((1.0 - sv) * est * cap * 64.0, -static_cast<double>(qmax)), static_cast<double>(qmax));
+                        dst[static_cast<std::size_t>(y - y0) * kTile + (x - x0)] = static_cast<std::int16_t>(std::floor(v + 0.5));
+                    }
+            }
+        });
+        // write back, and rebuild the refined tiles' layer bits
+        parallelRows(static_cast<int>(todo.size()), ex_, [&](int ta, int tb) {
+            for (int ti = ta; ti < tb; ++ti) {
+                const int tx = todo[static_cast<std::size_t>(ti)] % tilesW_, ty = todo[static_cast<std::size_t>(ti)] / tilesW_;
+                const int x0 = tx * kTile, x1 = std::min(x0 + kTile, w_), y0 = ty * kTile, y1 = std::min(y0 + kTile, h_);
+                const std::int16_t* src = out.data() + static_cast<std::size_t>(ti) * kTile * kTile;
+                std::uint64_t mB = 0, mF = 0;
+                for (int y = y0; y < y1; ++y) {
+                    std::int16_t* r = radQ_.data() + static_cast<std::size_t>(y) * w_;
+                    for (int x = x0; x < x1; ++x) {
+                        const int rq = src[static_cast<std::size_t>(y - y0) * kTile + (x - x0)];
+                        r[x] = static_cast<std::int16_t>(rq);
+                        const std::uint64_t bm = bitsOf[static_cast<std::size_t>(std::abs(rq))];
+                        if (rq > 0) {
+                            mB |= bm;
+                        } else {
+                            mF |= bm;
+                        }
+                    }
+                }
+                const std::size_t i = static_cast<std::size_t>(ty) * tilesW_ + tx;
+                layerMask_[i] = mB | mF;
+                layerMaskB_[i] = mB;
+                layerMaskF_[i] = mF;
+            }
+        });
+        st_.edgeMs = msSince(te);
+    }
+
+    // B33.1 (behind_sources in the reference): an excluded pixel's colour for the behind layers, the nearest clean
+    // behind cell's mean linear colour; false when the pixel is not excluded (or no clean cell exists)
+    bool exclFillAt(int x, int y, float* c) const {
+        if (exclFill_.empty()) return false;
+        const std::size_t i = static_cast<std::size_t>(y / fw_) * mw_ + x / fw_;
+        if (excl_[i] != 1) return false;
+        for (int k = 0; k < 3; ++k) c[k] = exclFill_[i * 3 + k];
+        return true;
+    }
+
+    // B33.1: the clean behind cells' mean linear colour propagated to every cell (nearest clean cell, nearest_fill's
+    // chamfer order), read by exclFillAt. Runs after the tone tables (linAt) and before the layers.
+    const std::vector<unsigned char>& cleanOf() const { return excl_; }  // 2: a clean behind cell (the fill's source)
+
+    void exclusionFill() {
+        const std::vector<unsigned char>& clean = cleanOf();
+        bool any = false;
+        for (unsigned char e : excl_) any = any || e == 1;
+        if (!any) return;
+        // blocks of kExclBlock x kExclBlock working cells: the mean of their clean cells' mean linear colours; a block
+        // with under half of its cells clean is no source (a lone speckle at the clean region's rim)
+        const int bw = (mw_ + kExclBlock - 1) / kExclBlock, bh = (mh_ + kExclBlock - 1) / kExclBlock, nb = bw * bh;
+        const auto blockOf = [&](std::size_t i) {
+            return static_cast<int>((i / mw_) / kExclBlock) * bw + static_cast<int>((i % mw_) / kExclBlock);
+        };
+        std::vector<int> cnt(static_cast<std::size_t>(nb), 0), cells(static_cast<std::size_t>(nb), 0);
+        for (std::size_t i = 0; i < clean.size(); ++i) {
+            ++cells[static_cast<std::size_t>(blockOf(i))];
+            if (clean[i] == 2) ++cnt[static_cast<std::size_t>(blockOf(i))];
+        }
+        std::vector<int> src(static_cast<std::size_t>(nb), -1);
+        bool anyClean = false;
+        for (int i = 0; i < nb; ++i)
+            if (cnt[static_cast<std::size_t>(i)] > 0 && 2 * cnt[static_cast<std::size_t>(i)] >= cells[static_cast<std::size_t>(i)]) {
+                src[static_cast<std::size_t>(i)] = i;
+                anyClean = true;
+            }
+        if (!anyClean) return;
+        const int cw = bw, chh = bh;
+        const auto d2 = [&](int i, int j) {
+            const long dx = i % cw - j % cw, dy = i / cw - j / cw;
+            return dx * dx + dy * dy;
+        };
+        const auto relax = [&](int i, int nx, int ny) {
+            if (nx < 0 || ny < 0 || nx >= cw || ny >= chh) return;
+            const int c = src[static_cast<std::size_t>(ny) * cw + nx];
+            if (c < 0) return;
+            int& s = src[static_cast<std::size_t>(i)];
+            if (s < 0 || d2(i, c) < d2(i, s)) s = c;
+        };
+        for (int y = 0; y < chh; ++y)
+            for (int x = 0; x < cw; ++x) {
+                const int i = y * cw + x;
+                relax(i, x - 1, y);
+                relax(i, x - 1, y - 1);
+                relax(i, x, y - 1);
+                relax(i, x + 1, y - 1);
+            }
+        for (int y = chh - 1; y >= 0; --y)
+            for (int x = cw - 1; x >= 0; --x) {
+                const int i = y * cw + x;
+                relax(i, x + 1, y);
+                relax(i, x + 1, y + 1);
+                relax(i, x, y + 1);
+                relax(i, x - 1, y + 1);
+            }
+        // the source blocks some excluded cell takes, and their clean cells' mean colours
+        std::vector<unsigned char> need(static_cast<std::size_t>(nb), 0);
+        for (std::size_t i = 0; i < excl_.size(); ++i)
+            if (excl_[i] == 1) need[static_cast<std::size_t>(src[static_cast<std::size_t>(blockOf(i))])] = 1;
+        std::vector<double> bsum(static_cast<std::size_t>(nb) * 3, 0.0);
+        parallelRows(bh, ex_, [&](int a, int b) {
+            for (int by = a; by < b; ++by)
+                for (int bx = 0; bx < bw; ++bx) {
+                    const int bi = by * bw + bx;
+                    if (!need[static_cast<std::size_t>(bi)]) continue;
+                    for (int cy = by * kExclBlock; cy < std::min((by + 1) * kExclBlock, mh_); ++cy)
+                        for (int cx = bx * kExclBlock; cx < std::min((bx + 1) * kExclBlock, mw_); ++cx) {
+                            if (clean[static_cast<std::size_t>(cy) * mw_ + cx] != 2) continue;
+                            double sum[3] = {0, 0, 0};
+                            int n = 0;
+                            for (int y = cy * fw_; y < std::min((cy + 1) * fw_, h_); ++y)
+                                for (int x = cx * fw_; x < std::min((cx + 1) * fw_, w_); ++x) {
+                                    float c[3];
+                                    linAt(x, y, c);
+                                    for (int k = 0; k < 3; ++k) sum[k] += c[k];
+                                    ++n;
+                                }
+                            for (int k = 0; k < 3; ++k) bsum[static_cast<std::size_t>(bi) * 3 + k] += sum[k] / n;
+                        }
+                }
+        });
+        exclFill_.assign(excl_.size() * 3, 0.0f);
+        for (std::size_t i = 0; i < excl_.size(); ++i)
+            if (excl_[i] == 1) {
+                const std::size_t sb = static_cast<std::size_t>(src[static_cast<std::size_t>(blockOf(i))]);
+                for (int k = 0; k < 3; ++k) exclFill_[i * 3 + k] = static_cast<float>(bsum[sb * 3 + k] / cnt[sb]);
+            }
+    }
+
     // Encoded -> linear (curve input units) with the HDR continuation, one pixel.
     void linAt(int x, int y, float* o) const {
         if (im_.rgba != nullptr) {
@@ -1506,7 +1854,7 @@ private:
                     if (!(wl[0] > 0.0f || wl[1] > 0.0f || wl[2] > 0.0f)) continue;
                 }
                 float c[3];
-                lin(x, y, c);
+                if (behind != 0 || !exclFillAt(x, y, c)) lin(x, y, c);
                 float* o = rowB[behind] + static_cast<std::size_t>(x / q) * NC;
                 o[0] += wl[0] * c[0];
                 o[1] += wl[1] * c[1];
@@ -1853,7 +2201,7 @@ private:
                     float* tb = base[side][li];
                     if (tb == nullptr) continue;  // cannot happen: the bits allocated it
                     if (!have) {
-                        lin(x, y, c);
+                        if (side != 0 || !exclFillAt(x, y, c)) lin(x, y, c);
                         have = true;
                     }
                     float* o = tb + static_cast<std::size_t>(lyo + (x / q - lx0)) * NC;
@@ -2331,6 +2679,9 @@ private:
     std::vector<std::int16_t> radQ_;
     std::vector<double> rad_, rad2_;
     int mw_ = 0, mh_ = 0, w_ = 0, h_ = 0, kmax_ = 1, tilesW_ = 0, tilesH_ = 0, nc_ = 4;
+    int fw_ = 1;  // B33.1: the working grid's cell size (px)
+    std::vector<unsigned char> excl_;  // B33.1: working cells whose behind sources take the clean background's colour
+    std::vector<float> exclFill_;      // B33.1: that colour per working cell (empty: none)
     std::vector<std::uint64_t> layerMask_, layerMaskB_, layerMaskF_;  // B33: all, behind (q > 0), front (q < 0)
     std::vector<float> uLut_[3];
     Axis gX_, gY_;
