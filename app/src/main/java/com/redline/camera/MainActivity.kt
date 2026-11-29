@@ -97,6 +97,7 @@ import com.redline.camera.video.VideoReport
 import com.redline.camera.video.VideoSizes
 import com.redline.camera.viewfinder.LookRenderSize
 import com.redline.camera.viewfinder.PreviewLoadReading
+import com.redline.camera.viewfinder.PreviewPhases
 import com.redline.camera.viewfinder.PreviewTextureView
 import com.redline.camera.viewfinder.TouchFocusReport
 import com.redline.camera.viewfinder.TouchGeometry
@@ -513,6 +514,10 @@ class MainActivity : ComponentActivity() {
         override fun onPreviewLoad(reading: PreviewLoadReading) {
             // B23b.1: rapid fire counts the under-load meter (burst pauses and their warm-up excluded) while the queue drains.
             update { s -> s.copy(burst = s.burst.load(reading)) }
+        }
+
+        override fun onPreviewPhases(phases: PreviewPhases) {
+            updateViewfinder { it.copy(phases = phases) }
         }
 
         override fun onStreaming(setup: ViewfinderSetup, stabilization: Boolean) {

@@ -1,0 +1,167 @@
+package com.redline.camera.viewfinder
+
+import kotlin.math.ceil
+
+/**
+ * B33: what the app is doing while a preview frame arrives. One phase per frame, the first that holds: [CAPTURE] (a press
+ * waiting or a shot capturing), [RENDER] (shots out of the camera and not yet saved: merge, render, detail, store), [DOF]
+ * (depth or bokeh work for a saved shot), else [IDLE].
+ */
+enum class PreviewPhase(val key: String) {
+    IDLE("idle"),
+    CAPTURE("capture"),
+    RENDER("render"),
+    DOF("dof");
+
+    companion object {
+        fun of(capturing: Boolean, processing: Boolean, dof: Boolean): PreviewPhase = when {
+            capturing -> CAPTURE
+            processing -> RENDER
+            dof -> DOF
+            else -> IDLE
+        }
+    }
+}
+
+/** B33: one phase's preview frames: intervals, drops, the worst interval and the 1 s fps readings (min and p5). */
+data class PhaseFrames(
+    val intervals: Int,
+    val dropped: Int,
+    val worstIntervalMs: Double,
+    val fpsSamples: Int,
+    val fpsMin: Double?,
+    val fpsP5: Double?,
+    val seconds: Double
+) {
+    fun toMap(): Map<String, Any?> = linkedMapOf(
+        "frames" to intervals,
+        "dropped" to dropped,
+        "worst_interval_ms" to round2(worstIntervalMs),
+        "fps_samples" to fpsSamples,
+        "fps_min" to fpsMin?.let { round2(it) },
+        "fps_p5" to fpsP5?.let { round2(it) },
+        "seconds" to round2(seconds)
+    )
+
+    private fun round2(v: Double): Double = Math.round(v * 100.0) / 100.0
+}
+
+/**
+ * B33: the preview fps per phase ([PreviewPhase]), so a device run shows which phase dips. It is fed the intervals the
+ * under-load meter counted ([PreviewLoadMeter.frame]: burst pauses and their warm-up are already left out), each tagged
+ * with the phase it arrived in. A phase change or a break starts a new fps window; a reading (frames over the last
+ * [windowNs], once the window holds [PreviewLoadMeter.MIN_WINDOW_FRAMES]) is taken every [sampleEvery] counted frames,
+ * about twice a second at 30 fps, like the overall reading. Drops: an interval over 1.5x the frame time, as [FrameStats].
+ */
+class PreviewPhaseMeter(val targetFps: Int, private val windowNs: Long = 1_000_000_000L, private val sampleEvery: Int = 15) {
+    private val expectedNs = 1_000_000_000L / targetFps.coerceAtLeast(1)
+
+    private class Acc {
+        var intervals = 0
+        var dropped = 0
+        var worstNs = 0L
+        var totalNs = 0L
+        var min = Double.POSITIVE_INFINITY
+        var samples = 0
+        val ring = DoubleArray(READINGS_KEPT)
+    }
+
+    private val acc = Array(PreviewPhase.entries.size) { Acc() }
+    private val window = ArrayDeque<Long>()
+    private var windowPhase: PreviewPhase? = null
+    private var sinceReading = 0
+
+    /** No interval to the next frame (a new session, a pause, the warm-up). */
+    fun breakRun() {
+        window.clear()
+        windowPhase = null
+        sinceReading = 0
+    }
+
+    /** A preview frame at [timestampNs] in [phase]; [countedIntervalNs] is the interval the load meter counted, or null. */
+    fun frame(phase: PreviewPhase, timestampNs: Long, countedIntervalNs: Long?) {
+        if (countedIntervalNs == null) {
+            breakRun()
+            windowPhase = phase
+            window.addLast(timestampNs)
+            return
+        }
+        val a = acc[phase.ordinal]
+        a.intervals++
+        a.totalNs += countedIntervalNs
+        if (countedIntervalNs * 2 > expectedNs * 3) a.dropped++
+        if (countedIntervalNs > a.worstNs) a.worstNs = countedIntervalNs
+        if (windowPhase != phase) {
+            window.clear()
+            sinceReading = 0
+            windowPhase = phase
+            // The interval counts for this phase; the window starts at its first frame.
+            window.addLast(timestampNs - countedIntervalNs)
+        }
+        window.addLast(timestampNs)
+        while (window.size > 2 && timestampNs - window.first() > windowNs) window.removeFirst()
+        sinceReading++
+        if (sinceReading >= sampleEvery && window.size >= PreviewLoadMeter.MIN_WINDOW_FRAMES) {
+            sinceReading = 0
+            val span = window.last() - window.first()
+            if (span > 0) {
+                val fps = (window.size - 1) * 1e9 / span
+                a.ring[a.samples % READINGS_KEPT] = fps
+                a.samples++
+                if (fps < a.min) a.min = fps
+            }
+        }
+    }
+
+    fun phase(p: PreviewPhase): PhaseFrames {
+        val a = acc[p.ordinal]
+        val n = minOf(a.samples, READINGS_KEPT)
+        val p5 = if (n == 0) {
+            null
+        } else {
+            val sorted = a.ring.copyOf(n).also { it.sort() }
+            sorted[(ceil(0.05 * n).toInt()).coerceIn(1, n) - 1]
+        }
+        return PhaseFrames(
+            intervals = a.intervals,
+            dropped = a.dropped,
+            worstIntervalMs = a.worstNs / 1e6,
+            fpsSamples = a.samples,
+            fpsMin = if (a.samples > 0) a.min else null,
+            fpsP5 = p5,
+            seconds = a.totalNs / 1e9
+        )
+    }
+
+    fun snapshot(): PreviewPhases = PreviewPhases(PreviewPhase.entries.associateWith { phase(it) })
+
+    companion object {
+        /** Readings kept per phase for the p5 (the minimum is over the whole session). */
+        const val READINGS_KEPT = 2048
+    }
+}
+
+/** B33: the "preview_phases" section of the viewfinder report, and the B33 gate (fps >= 29.5 while saving). */
+data class PreviewPhases(val phases: Map<PreviewPhase, PhaseFrames>) {
+    /** The lowest fps reading in the saving phases (capture, render, DOF); null without a reading. */
+    val savingFpsMin: Double?
+        get() = SAVING.mapNotNull { phases[it]?.fpsMin }.minOrNull()
+
+    val savingDropped: Int get() = SAVING.sumOf { phases[it]?.dropped ?: 0 }
+
+    val gatePassed: Boolean? get() = savingFpsMin?.let { it >= GATE_FPS }
+
+    fun toMap(): Map<String, Any?> {
+        val out = linkedMapOf<String, Any?>()
+        for (p in PreviewPhase.entries) out[p.key] = phases[p]?.toMap()
+        out["saving_fps_min"] = savingFpsMin?.let { Math.round(it * 100.0) / 100.0 }
+        out["saving_dropped"] = savingDropped
+        out["gate"] = linkedMapOf("saving_fps_min_ge_29_5" to gatePassed)
+        return out
+    }
+
+    companion object {
+        const val GATE_FPS = 29.5
+        val SAVING = listOf(PreviewPhase.CAPTURE, PreviewPhase.RENDER, PreviewPhase.DOF)
+    }
+}
