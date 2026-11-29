@@ -39,8 +39,29 @@ object DofMath {
     /** B40: a tap older than the current AF scene, not reused: the person region instead. */
     const val POINT_TAP_STALE_PERSON = "tap_stale_person"
 
-    /** B40: a person region whose nearest pixel is within this share of the frame diagonal of the tap can take it. */
+    /**
+     * B40: a person region whose nearest pixel is within this share of the frame diagonal of the tap can take it. B33: the
+     * outer limit, where only an AF reading that clearly confirms the person snaps ([SNAP_CONFIRM_LN]).
+     */
     const val SNAP_RADIUS_DIAG = 0.06
+
+    /**
+     * B33: the person's edge band (the dilated mask), as a share of the frame diagonal: about half the tap's AF window
+     * (TouchFocus DEFAULT_REGION_SHORT_SIDE 0.11 of the short side is 3.05 % of a 3:2 diagonal), so a tap this close had the
+     * person inside its AF window. Inside it, a tap at the person's own depth (within the AF's depth of field) snaps.
+     */
+    const val SNAP_BAND_DIAG = 0.03
+
+    /**
+     * B33: the margin (log diopters, a factor of 2) by which the AF reading must be nearer the person's nominal depth than
+     * the tap's for the AF to confirm the person. The relative depth has no metric scale, so the bare "nearer" of B40
+     * snapped a deliberate tap on a near wall beside a close person (person 0.6 m, wall 1.5 m: the nominal 1 D scale put
+     * the wall's reading closer to the person); a factor of 2 survives the scale being wrong by about that much.
+     */
+    val SNAP_CONFIRM_LN: Double = ln(2.0)
+
+    /** B33: the AF depth-of-field tolerance (diopters) when the caller has no lens to derive it from (50 mm, f/18.7). */
+    const val SNAP_AF_TOL_DIOPTERS = 0.22
 
     /** B40: the person's anchored depth is the median depth of its region's pixels within this share of the diagonal. */
     const val SNAP_ANCHOR_DIAG = 0.12
@@ -279,8 +300,14 @@ object DofMath {
         val tapDepth: Double? = null,
         val personDepth: Double? = null,
         /** Nearest person pixel to the tap, as a share of the frame diagonal. */
-        val personGapDiag: Double? = null
+        val personGapDiag: Double? = null,
+        /** B33: why a snap candidate (AF nearer the person) snapped or not: [SNAP_CHECK_BAND], [SNAP_CHECK_AF], [SNAP_CHECK_REFUSED]. */
+        val snapCheck: String? = null
     )
+
+    const val SNAP_CHECK_BAND = "edge_band_same_depth"
+    const val SNAP_CHECK_AF = "af_confirms_person"
+    const val SNAP_CHECK_REFUSED = "af_not_conclusive"
 
     /** The person mask's 4-connected regions of pixels >= 0.5 (pixel indices), in scan order. */
     fun personRegions(mask: FloatArray, w: Int, h: Int): List<IntArray> {
@@ -338,6 +365,34 @@ object DofMath {
         return c[(q * (n - 1)).toInt().coerceIn(0, n - 1)].toDouble()
     }
 
+    /**
+     * B33: the phone's own depth of field around its focus plane, half-depth in diopters: N c / f^2 on the full-frame
+     * equivalent ([phoneN] the phone's equivalent f-number for the crop, [focalMm] the virtual focal length, [COC_FF_MM]).
+     * Two depths closer than this in front of the camera's AF are both sharp in the phone's own capture.
+     */
+    fun afToleranceDiopters(focalMm: Double, phoneN: Double?): Double {
+        if (phoneN == null || !phoneN.isFinite() || phoneN <= 0.0 || !focalMm.isFinite() || focalMm <= 1.0) return SNAP_AF_TOL_DIOPTERS
+        return phoneN * COC_FF_MM / (focalMm * focalMm) * 1000.0
+    }
+
+    /** B33: the preview fps minimum during a DOF job at or above which the next viewfinder job may take one more thread. */
+    const val VF_FPS_HEADROOM = 29.7
+
+    /** B33: below this preview fps minimum during a DOF job (the B33 gate), the viewfinder budget drops back to [base]. */
+    const val VF_FPS_FLOOR = 29.5
+
+    /**
+     * B33: the bokeh's thread count for the next job while the viewfinder shows. It starts at [base] (the B31.1 budget)
+     * and takes one more thread (up to [max]) after a job whose preview fps minimum [lastFpsMin] kept the headroom; it
+     * falls back to [base] after one that dipped below the floor; no reading (no fps sample during the job) keeps it.
+     */
+    fun viewfinderThreads(lastFpsMin: Double?, current: Int, base: Int, max: Int): Int = when {
+        lastFpsMin == null || !lastFpsMin.isFinite() -> current.coerceIn(base, max)
+        lastFpsMin >= VF_FPS_HEADROOM -> (current + 1).coerceIn(base, max)
+        lastFpsMin < VF_FPS_FLOOR -> base
+        else -> current.coerceIn(base, max)
+    }
+
     /** Relative depth (nearer larger) to the nominal diopters of the AF comparison ([SNAP_NEAR_DIOPTERS] at [near]). */
     private fun nominalDiopters(r: Double, far: Double, near: Double): Double =
         max((r - far) / max(near - far, 1e-3), 0.0) * SNAP_NEAR_DIOPTERS
@@ -346,13 +401,20 @@ object DofMath {
      * B40: the focus point for a still. No tap: the person ([personFocusPoint]), else the centre. A [stale] tap is not
      * reused: the person, else the tap after all (it still anchors the AF distance better than the centre).
      *
-     * A fresh tap off the person snaps to the person when a person region's nearest pixel is within [SNAP_RADIUS_DIAG]
-     * of the frame diagonal of it AND the AF distance ([focus], LENS_FOCUS_DISTANCE) is closer to the person's anchored
-     * depth (the median depth of the region's pixels within [SNAP_ANCHOR_DIAG] of the tap) than to the depth at the tap
-     * (the bokeh's own window median): the AF followed the person and the tap landed beside them (a moving subject, a
-     * near miss), and anchoring the AF distance at the tap would put the plane on the background. Compared in log
-     * diopters on the bokeh's own anchoring (the 2 % far percentile at infinity), with the nominal scale
-     * [SNAP_NEAR_DIOPTERS]. Without a usable AF distance (the hyperfocal default) the tap is kept. The snapped point is
+     * A fresh tap off the person can snap to the nearest person region (B40: the AF followed the person and the tap landed
+     * beside them, a moving subject or a near miss, and anchoring the AF distance at the tap would put the plane on the
+     * background). B33 tightened it after a deliberate tap on a near wall beside a close person snapped. It weighs the AF
+     * distance ([focus], LENS_FOCUS_DISTANCE; never the hyperfocal default) against the person's anchored depth (the
+     * median depth of the region's pixels within [SNAP_ANCHOR_DIAG] of the tap) and the tap's (the bokeh's own window
+     * median), compared in log diopters on the bokeh's own anchoring (the 2 % far percentile at infinity, nominal scale
+     * [SNAP_NEAR_DIOPTERS]), in one of two ways:
+     * - edge band: the region is within [SNAP_BAND_DIAG] of the tap (the person was inside its AF window), the AF reading
+     *   is no nearer the tap's depth than the person's, and the tap's depth is the person's within the AF's depth of
+     *   field: |D_tap - D_person| <= [afTolDiopters] with the depths scaled so the person sits at the AF distance
+     *   (scale-free: AF x |1 - (r_tap - far) / (r_person - far)|); or
+     * - AF confirms: the region is within [SNAP_RADIUS_DIAG] and the AF reading is nearer the person by at least
+     *   [SNAP_CONFIRM_LN] (log diopters).
+     * The snapped point is
      * the region pixel nearest the tap whose focus window is on the person and whose depth is the anchored depth, so the
      * bokeh's own sample (and its person protection) lands on the person.
      */
@@ -363,7 +425,8 @@ object DofMath {
         mask: FloatArray?,
         w: Int,
         h: Int,
-        focus: FocusDistance?
+        focus: FocusDistance?,
+        afTolDiopters: Double = SNAP_AF_TOL_DIOPTERS
     ): FocusChoice {
         val person = personFocusPoint(mask, w, h)
         if (tap == null || stale) {
@@ -405,7 +468,13 @@ object DofMath {
         val lnAf = ln(max(af, SNAP_FLOOR_DIOPTERS))
         val dPerson = abs(lnAf - ln(max(nominalDiopters(rPerson, far, nearest), SNAP_FLOOR_DIOPTERS)))
         val dTap = abs(lnAf - ln(max(nominalDiopters(rTap, far, nearest), SNAP_FLOOR_DIOPTERS)))
-        if (dPerson >= dTap) return compared
+        // B33: the edge band at the person's own depth, or an AF reading that clearly confirms the person
+        val ratio = max(rTap - far, 0.0) / max(rPerson - far, 1e-3)
+        val sameDepth = af * abs(1.0 - ratio) <= afTolDiopters
+        val band = gapDiag <= SNAP_BAND_DIAG && sameDepth && dPerson <= dTap + 1e-9
+        val confirmed = dTap - dPerson >= SNAP_CONFIRM_LN
+        if (!band && !confirmed) return if (dPerson < dTap) compared.copy(snapCheck = SNAP_CHECK_REFUSED) else compared
+        val why = if (band) SNAP_CHECK_BAND else SNAP_CHECK_AF
         // the snapped point: on the person (its focus window's mask median), at the anchored depth, nearest the tap
         val tol = 0.05
         val dist = { i: Int -> Math.hypot(i % w - tx.toDouble(), i / w - ty.toDouble()) }
@@ -415,6 +484,6 @@ object DofMath {
             val py = (i / w + 0.5) / h
             windowMedian(mask, w, h, px, py) >= 0.5 && abs(windowMedian(depth, w, h, px, py) - rPerson) <= tol
         } ?: cands.firstOrNull() ?: near.minBy(dist)
-        return compared.copy(point = POINT_TAP_SNAPPED, x = (pick % w + 0.5) / w, y = (pick / w + 0.5) / h)
+        return compared.copy(point = POINT_TAP_SNAPPED, x = (pick % w + 0.5) / w, y = (pick / w + 0.5) / h, snapCheck = why)
     }
 }

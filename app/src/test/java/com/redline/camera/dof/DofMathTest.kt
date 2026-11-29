@@ -236,6 +236,7 @@ class DofMathTest {
         assertEquals(0.5, c.y, 0.05)
         assertEquals(0.8, c.personDepth!!, 1e-6)
         assertEquals(0.05, c.tapDepth!!, 1e-6)
+        assertEquals(DofMath.SNAP_CHECK_AF, c.snapCheck)
         // the bokeh's own sample at the snapped point is on the person and at its depth
         assertEquals(1.0, DofMath.windowMedian(sceneMask, sw, sh, c.x, c.y), 1e-9)
         assertEquals(0.8, DofMath.windowMedian(sceneDepth, sw, sh, c.x, c.y), 1e-6)
@@ -257,6 +258,80 @@ class DofMathTest {
         // just outside the snap radius (6 % of the diagonal = 4.3 px): kept even with AF on the person
         val wide = DofMath.chooseFocus(25.0 / sw to 0.5, false, sceneDepth, sceneMask, sw, sh, af(0.8f))
         assertEquals(DofMath.POINT_TAP, wide.point)
+    }
+
+    // B33: a near wall beside a close person, with farther background: a window at relative depth 0 (columns 0..9, the
+    // far anchor), the wall at 0.35 (columns 10..29 and 45..59), the person (mask 1) at 1.0 (columns 30..44). Person
+    // 0.6 m (1.67 D), wall 1.5 m (0.67 D). [hair]: columns 28..29 at the person's depth but outside the mask.
+    private fun wallScene(hair: Boolean): Pair<FloatArray, FloatArray> {
+        val d = FloatArray(sw * sh) { i ->
+            when (i % sw) {
+                in 0..9 -> 0f
+                in 30..44 -> 1f
+                in 28..29 -> if (hair) 1f else 0.35f
+                else -> 0.35f
+            }
+        }
+        return d to FloatArray(sw * sh) { i -> if (i % sw in 30..44) 1f else 0f }
+    }
+
+    @Test
+    fun tapJustOffMovingChildSnapsWhenAfConfirmsPerson() {
+        // the child moved after the AF locked at 0.6 m; the tap (3 px = 4.2 % of the diagonal, outside the edge band) now
+        // lands on the wall behind him: the AF reading is nearer the person by more than a factor of 2 -> snap
+        val (d, m) = wallScene(hair = false)
+        val c = DofMath.chooseFocus(27.5 / sw to 0.5, false, d, m, sw, sh, af(1f / 0.6f), 0.22)
+        assertEquals(DofMath.POINT_TAP_SNAPPED, c.point)
+        assertEquals(DofMath.SNAP_CHECK_AF, c.snapCheck)
+        assertTrue(c.x * sw >= 30 && c.x * sw <= 45)
+        assertEquals(0.35, c.tapDepth!!, 1e-6)
+        assertEquals(1.0, c.personDepth!!, 1e-6)
+        assertTrue(c.personGapDiag!! > DofMath.SNAP_BAND_DIAG && c.personGapDiag!! < DofMath.SNAP_RADIUS_DIAG)
+    }
+
+    @Test
+    fun deliberateTapOnWallBehindCloseNearPersonIsKept() {
+        // B40 false positive: the AF read the wall (1.5 m) and the nominal 1 D scale put that reading nearer the person
+        // than the wall, so B40 snapped. B33: not by a factor of 2, and the wall is not at the person's depth -> kept,
+        // just outside the edge band and inside it alike
+        val (d, m) = wallScene(hair = false)
+        for (tx in listOf(27.5, 28.5)) {
+            val c = DofMath.chooseFocus(tx / sw to 0.5, false, d, m, sw, sh, af(1f / 1.5f), 0.22)
+            assertEquals("tap at column $tx", DofMath.POINT_TAP, c.point)
+            assertEquals(tx / sw, c.x, 1e-9)
+            assertEquals(DofMath.SNAP_CHECK_REFUSED, c.snapCheck)
+        }
+        assertTrue(DofMath.chooseFocus(28.5 / sw to 0.5, false, d, m, sw, sh, af(1f / 1.5f)).personGapDiag!! <= DofMath.SNAP_BAND_DIAG)
+    }
+
+    @Test
+    fun edgeBandTapAtPersonDepthSnaps() {
+        // a tap on the person's hair just outside the mask (2 px = 2.8 % of the diagonal), at the person's depth: the edge
+        // band snaps it whatever the nominal comparison says (the AF and the tap agree)
+        val (d, m) = wallScene(hair = true)
+        val c = DofMath.chooseFocus(28.5 / sw to 0.5, false, d, m, sw, sh, af(1f / 0.6f), 0.22)
+        assertEquals(DofMath.POINT_TAP_SNAPPED, c.point)
+        assertEquals(DofMath.SNAP_CHECK_BAND, c.snapCheck)
+        // the same tap 2 px further out (outside the band, its window on the wall) with the AF on the wall: kept
+        val far = DofMath.chooseFocus(26.5 / sw to 0.5, false, d, m, sw, sh, af(1f / 1.5f), 0.22)
+        assertEquals(DofMath.POINT_TAP, far.point)
+    }
+
+    @Test
+    fun afToleranceFromThePhoneDepthOfField() {
+        assertEquals(18.7 * 0.03 / 2500.0 * 1000.0, DofMath.afToleranceDiopters(50.0, 18.7), 1e-9)
+        assertTrue(DofMath.afToleranceDiopters(24.0, 9.0) > DofMath.afToleranceDiopters(70.0, 26.2))
+        assertEquals(DofMath.SNAP_AF_TOL_DIOPTERS, DofMath.afToleranceDiopters(50.0, null), 1e-12)
+    }
+
+    @Test
+    fun viewfinderThreadsFollowThePreviewHeadroom() {
+        assertEquals(3, DofMath.viewfinderThreads(null, 3, 3, 4))
+        assertEquals(4, DofMath.viewfinderThreads(29.9, 3, 3, 4))
+        assertEquals(4, DofMath.viewfinderThreads(30.0, 4, 3, 4))
+        assertEquals(4, DofMath.viewfinderThreads(29.6, 4, 3, 4))
+        assertEquals(3, DofMath.viewfinderThreads(29.0, 4, 3, 4))
+        assertEquals(3, DofMath.viewfinderThreads(Double.NaN, 3, 3, 4))
     }
 
     @Test

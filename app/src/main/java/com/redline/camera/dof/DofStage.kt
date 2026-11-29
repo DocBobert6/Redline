@@ -76,6 +76,9 @@ class DofStage(context: Context, val depth: DepthService) {
 
     @Volatile private var jobFpsMin: Double? = null
 
+    /** B33: the viewfinder budget's thread count ([DofMath.viewfinderThreads], capped at [VF_MAX_THREADS] since piece B). */
+    @Volatile private var vfThreads: Int = VF_THREADS
+
     /** How long the save path waits for this shot's depth (the engine's GPU run is ~160 ms on the baseline phone). */
     @Volatile var syncTimeoutMs: Long = DepthService.SYNC_TIMEOUT_MS
 
@@ -288,12 +291,16 @@ class DofStage(context: Context, val depth: DepthService) {
             val vf = runCatching { viewfinderActive() }.getOrDefault(true)
             val r = job.request.copy(
                 still = still,
-                threads = if (vf) VF_THREADS else MAX_THREADS,
+                threads = if (vf) vfThreads else MAX_THREADS,
                 nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE,
-                lowMemory = runCatching { lowMemory() }.getOrDefault(false)
+                lowMemory = runCatching { lowMemory() }.getOrDefault(false),
+                // B33: no pinning while the viewfinder shows (the preview owns the big cores; the workers spread onto
+                // the little ones, which the pool's small tasks balance across)
+                bigCores = !vf
             )
             jobFpsMin = null
             val out = apply(r)
+            if (vf) vfThreads = DofMath.viewfinderThreads(jobFpsMin, vfThreads, VF_THREADS, VF_MAX_THREADS)
             var shot = out.shot ?: return
             if (shot.applied) {
                 val label = DofMath.label(shot.aperture)
@@ -373,7 +380,16 @@ class DofStage(context: Context, val depth: DepthService) {
             if (!maps.usable) {
                 return skip("low confidence (%.2f < 0.35)".format(maps.confidence), handled = true, open = true, extra = withDepth)
             }
-            val choice = DofMath.chooseFocus(r.tap, r.tapStale, maps.depth, maps.mask, maps.width, maps.height, r.focus)
+            val choice = DofMath.chooseFocus(
+                r.tap,
+                r.tapStale,
+                maps.depth,
+                maps.mask,
+                maps.width,
+                maps.height,
+                r.focus,
+                DofMath.afToleranceDiopters(r.focalMm, phoneN)
+            )
             val point = choice.point
             val fx = choice.x
             val fy = choice.y
@@ -446,6 +462,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 tapDepth = choice.tapDepth,
                 personDepth = choice.personDepth,
                 personGapDiag = choice.personGapDiag,
+                snapCheck = choice.snapCheck,
                 phoneEquivalentAperture = phoneN,
                 confidence = maps.confidence.toDouble(),
                 depthMs = maps.depthMs,
@@ -637,8 +654,19 @@ class DofStage(context: Context, val depth: DepthService) {
         /** The DOF stage's own thread cap (viewfinder hidden). */
         const val MAX_THREADS = 4
 
-        /** B31.1: the throttle budget while the viewfinder is showing (the preview's threads win every contended core). */
+        /**
+         * B31.1: the throttle budget while the viewfinder is showing (the preview's threads win every contended core).
+         * B33: the starting count ([DofMath.viewfinderThreads] may add one only up to [VF_MAX_THREADS]).
+         */
         const val VF_THREADS = 3
+
+        /**
+         * B33 piece B: the viewfinder budget's ceiling. Piece A let a 4th thread in after a job that kept >= 29.7 fps, but
+         * that job's own dip is only seen after it (the budget falls back for the next one), and the device's 3-thread
+         * B31.1 run already dipped to 29.0. Until a device run shows 4 threads keep >= 29.5, the ceiling is the base:
+         * the viewfinder budget stays at 3 (4 with the viewfinder hidden, [MAX_THREADS]).
+         */
+        const val VF_MAX_THREADS = VF_THREADS
         const val VF_NICE = 10
 
         /** B31.1: how long a queued job waits for the capture pipeline to go idle before it runs anyway. */

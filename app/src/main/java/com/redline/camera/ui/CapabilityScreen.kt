@@ -224,8 +224,10 @@ fun CapabilityScreen(
                 item {
                     DepthCard(state.depth, onToggleDepth)
                 }
-                item {
-                    VideoCard(state.video, onToggleVideo)
+                if (!VideoReport.PARKED) {
+                    item {
+                        VideoCard(state.video, onToggleVideo)
+                    }
                 }
                 item {
                     LookPreviewCard(state.lookPreview, onToggleLook, onCycleLookStrength)

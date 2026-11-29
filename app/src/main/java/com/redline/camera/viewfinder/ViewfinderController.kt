@@ -239,6 +239,9 @@ class ViewfinderController(
         /** B23b.1: the under-load meter (burst pauses and the warm-up after them excluded), alongside [onPreviewFps]. */
         fun onPreviewLoad(reading: PreviewLoadReading) {}
 
+        /** B33: preview fps and drops per phase (idle, capture, render, DOF), alongside [onPreviewFps]. */
+        fun onPreviewPhases(phases: PreviewPhases) {}
+
         /** The repeating request is running with these settings. */
         fun onStreaming(setup: ViewfinderSetup, stabilization: Boolean)
 
@@ -339,14 +342,18 @@ class ViewfinderController(
     /** B23b.1: loaded from a backlog of two until the queue is empty (see [GovernorLatch]). */
     private val governorLatch = GovernorLatch()
 
-    private fun budget(maxThreads: Int): WorkerBudget = WorkerGovernor.budget(
+    private fun budget(maxThreads: Int): WorkerBudget = WorkerGovernor.reserveForPreview(
+        WorkerGovernor.budget(
+            viewfinderActive,
+            loadProcessing,
+            loadCapturing,
+            maxThreads,
+            governorLatch.latched,
+            loadBurstCapturing,
+            loadHoldingFill
+        ),
         viewfinderActive,
-        loadProcessing,
-        loadCapturing,
-        maxThreads,
-        governorLatch.latched,
-        loadBurstCapturing,
-        loadHoldingFill
+        renderThreads
     )
 
     /**
@@ -374,7 +381,8 @@ class ViewfinderController(
      * and at most [STAGED_MAX] shots are between render start and store end. MediaStore inserts keep the save order.
      */
     private val renderLane = GovernedLane("redline-render", { budget(renderThreads) }) { b, _ ->
-        colourPipeline?.threadLimit = if (b.loaded) b.threads else null
+        // B33: the limit also holds the preview's reserved core while the viewfinder shows ([WorkerGovernor.reserveForPreview]).
+        colourPipeline?.threadLimit = if (b.loaded || b.threads < renderThreads) b.threads else null
     }
 
     /** B23b.1: under load the store lane (JPEG encode, EXIF, MediaStore) runs [WorkerGovernor.STORE_NICE_STEP] nicer. */
@@ -418,6 +426,12 @@ class ViewfinderController(
 
     /** B23b.1: preview fps under load with burst pauses and the warm-up after them excluded. */
     private var loadMeter = PreviewLoadMeter(PreviewFps.TARGET)
+
+    /** B33: the under-load meter's counted intervals split by phase. */
+    private var phaseMeter = PreviewPhaseMeter(PreviewFps.TARGET)
+
+    /** B33: depth or bokeh work for a saved shot is running ([setDof]; read per preview frame). */
+    @Volatile private var dofBusy: () -> Boolean = { false }
     private var frameStats = FrameStats(PreviewFps.TARGET)
     private var firstCaptureSeen = false
     private var streamStartMs = 0L
@@ -663,6 +677,7 @@ class ViewfinderController(
             stage.viewfinderActive = { viewfinderActive }
             stage.lowMemory = { systemLowOnMemory() }
         }
+        dofBusy = if (stage != null) ({ stage.busy }) else ({ false })
         saver.dof = stage
     }
 
@@ -2001,13 +2016,19 @@ class ViewfinderController(
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val warm = now - streamStartMs >= WARMUP_MS
             if (warm) frameStats.add(ts) else frameStats.breakRun()
-            if (warm) loadMeter.frame(ts, result.get(CaptureResult.SENSOR_FRAME_DURATION))
+            if (warm) {
+                val counted = loadMeter.frame(ts, result.get(CaptureResult.SENSOR_FRAME_DURATION))
+                phaseMeter.frame(previewPhase(), ts, counted)
+            } else {
+                phaseMeter.breakRun()
+            }
             val rate = fps.add(ts) ?: return
             if (now - lastFpsReportMs >= FPS_REPORT_MS) {
                 lastFpsReportMs = now
                 listener.onPreviewFps(rate, warm)
                 listener.onFrameStats(frameStats.intervals, frameStats.dropped, frameStats.worstNs / 1e6)
                 if (warm) listener.onPreviewLoad(loadMeter.reading())
+                if (warm) listener.onPreviewPhases(phaseMeter.snapshot())
                 listener.onPreviewValues(ResultValues.of(result))
             }
         }
@@ -2045,6 +2066,8 @@ class ViewfinderController(
             frameStats.breakRun()
             loadMeter = loadMeter.takeIf { it.targetFps == targetFps } ?: PreviewLoadMeter(targetFps)
             loadMeter.restart()
+            phaseMeter = phaseMeter.takeIf { it.targetFps == targetFps } ?: PreviewPhaseMeter(targetFps)
+            phaseMeter.breakRun()
             s.setRepeatingRequest(req.build(), captureCallback, handler)
             listener.onStreaming(su, stabilization && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
         } catch (e: Exception) {
@@ -2053,6 +2076,13 @@ class ViewfinderController(
             if (!afterBurst) listener.onError("preview request failed: ${e.javaClass.simpleName}")
         }
     }
+
+    /** B33: the phase of a preview frame (camera thread): a shot capturing or presses waiting, saving, DOF, else idle. */
+    private fun previewPhase(): PreviewPhase = PreviewPhase.of(
+        capturing = pending != null || waitingPresses.isNotEmpty(),
+        processing = jobs > 0,
+        dof = dofBusy()
+    )
 
     // ------------------------------------------------------------------------------------------ B24b touch focus
 

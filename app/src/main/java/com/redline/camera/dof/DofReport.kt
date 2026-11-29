@@ -18,6 +18,8 @@ data class DofShot(
     val tapDepth: Double? = null,
     val personDepth: Double? = null,
     val personGapDiag: Double? = null,
+    /** B33: why a snap candidate snapped (edge band / AF confirms) or was refused (DofMath.SNAP_CHECK_*). */
+    val snapCheck: String? = null,
     val phoneEquivalentAperture: Double? = null,
     val confidence: Double? = null,
     val depthMs: Long? = null,
@@ -66,6 +68,7 @@ data class DofShot(
         "tap_depth" to tapDepth?.let { r3(it) },
         "person_depth_near_tap" to personDepth?.let { r3(it) },
         "person_gap_diag" to personGapDiag?.let { r3(it) },
+        "snap_check" to snapCheck,
         "phone_equivalent_aperture" to phoneEquivalentAperture?.let { r1(it) },
         "confidence" to confidence?.let { r3(it) },
         "depth_ms" to depthMs,

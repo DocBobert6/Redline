@@ -190,7 +190,9 @@ data class ViewfinderMetrics(
     val droppedFrames: Int? = null,
     val worstFrameIntervalMs: Double? = null,
     /** Set when the Info-screen test toggle overrides the policy's preview stabilization. */
-    val stabilizationOverride: Boolean? = null
+    val stabilizationOverride: Boolean? = null,
+    /** B33: preview fps and drops per phase (idle, capture, render, DOF). */
+    val phases: PreviewPhases? = null
 ) {
     val fpsGatePassed: Boolean? get() = previewFpsMin?.let { it >= FPS_GATE - FPS_SLACK }
     val startGatePassed: Boolean? get() = firstFrameMs?.let { it < START_GATE_MS }
@@ -223,6 +225,7 @@ data class ViewfinderMetrics(
         "dropped_frames" to droppedFrames,
         "worst_frame_interval_ms" to worstFrameIntervalMs?.let { round2(it) },
         "stabilization_override" to stabilizationOverride,
+        "preview_phases" to phases?.toMap(),
         "gate" to linkedMapOf(
             "preview_fps_min_ge_30" to fpsGatePassed,
             "first_frame_lt_1000_ms" to startGatePassed

@@ -272,4 +272,75 @@ class LutMathTest {
         val few = TimingSnapshot(19, 4.7, 5.85, 6.2)
         assertEquals(null, LookPreviewReport(available = true, timing = few, timerMethod = "cpu_glfinish_estimate").gateLutLe8Ms)
     }
+
+    /**
+     * B33: the preview look stays within 1/255 of the reference [LutMath.applyLook] on the bundled LUT, with the preview
+     * path's own precision emulated: LUT nodes stored as RGB10_A2 (the format the device picks), the texture unit's
+     * trilinear weights in 8-bit fixed point (GLES hardware filtering precision), 8-bit camera input and RGBA8 output.
+     * The still pipeline does not use this path; this keeps the cheaper preview format honest against the reference.
+     */
+    @Test
+    fun previewPathStaysWithinOneStepOfTheReference() {
+        val f = listOf("src/main/assets/luts/redline_standard_preview_33.cube", "app/src/main/assets/luts/redline_standard_preview_33.cube")
+            .map { java.io.File(it) }
+            .firstOrNull { it.exists() } ?: return
+        val rows = f.readLines().map { it.trim() }.filter { it.isNotEmpty() && (it.first().isDigit() || it.first() == '-') }
+        val data = FloatArray(rows.size * 3)
+        rows.forEachIndexed { i, row -> row.split(Regex("\\s+")).take(3).forEachIndexed { c, v -> data[i * 3 + c] = v.toFloat() } }
+        val lut = CubeLut(33, floatArrayOf(0f, 0f, 0f), floatArrayOf(1f, 1f, 1f), data)
+        val n = lut.size
+        val packed = LutMath.toRgb10a2(lut)
+        val q = FloatArray(n * n * n * 3) { ((packed[it / 3] shr (10 * (it % 3))) and 0x3FF) / 1023f }
+        fun hw(e: FloatArray): FloatArray {
+            // GL_LINEAR on the 3D texture: texel space u * n - 0.5 with the half-texel scale/offset, 8-bit weights.
+            val i0 = IntArray(3)
+            val w = FloatArray(3)
+            for (c in 0..2) {
+                val u = LutMath.textureCoordinate(e[c], n) * n - 0.5f
+                val base = kotlin.math.floor(u).toInt().coerceIn(0, n - 2)
+                i0[c] = base
+                w[c] = Math.round((u - base).coerceIn(0f, 1f) * 256f) / 256f
+            }
+            val out = FloatArray(3)
+            for (db in 0..1) {
+                for (dg in 0..1) {
+                    for (dr in 0..1) {
+                        val wt = (if (dr == 1) w[0] else 1 - w[0]) * (if (dg == 1) w[1] else 1 - w[1]) * (if (db == 1) w[2] else 1 - w[2])
+                        val idx = (((i0[2] + db) * n + (i0[1] + dg)) * n + (i0[0] + dr)) * 3
+                        for (c in 0..2) out[c] += wt * q[idx + c]
+                    }
+                }
+            }
+            return out
+        }
+        var worst = 0
+        var at = ""
+        for (s in floatArrayOf(1f, 0.5f)) {
+            for (r in 0..255 step 5) {
+                for (g in 0..255 step 5) {
+                    for (b in 0..255 step 5) {
+                        val e = floatArrayOf(r / 255f, g / 255f, b / 255f)
+                        val looked = hw(e)
+                        val gpu = FloatArray(3) { c ->
+                            if (s >= 1f) {
+                                looked[c].coerceIn(0f, 1f)
+                            } else {
+                                val lin = LutMath.srgbDecode(e[c]) * (1 - s) + LutMath.srgbDecode(looked[c]) * s
+                                LutMath.srgbEncode(lin).coerceIn(0f, 1f)
+                            }
+                        }
+                        val ref = LutMath.applyLook(lut, e[0], e[1], e[2], s)
+                        for (c in 0..2) {
+                            val d = abs(Math.round(gpu[c] * 255f) - Math.round(ref[c] * 255f))
+                            if (d > worst) {
+                                worst = d
+                                at = "($r,$g,$b) s$s c$c"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertTrue("preview path off by $worst/255 at $at", worst <= 1)
+    }
 }

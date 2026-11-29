@@ -88,14 +88,17 @@ class PreviewLoadMeter(val targetFps: Int, private val windowNs: Long = 1_000_00
         closeResume()
     }
 
-    /** A preview frame (sensor timestamp, and the sensor frame duration from its result when known). */
-    fun frame(timestampNs: Long, frameDurationNs: Long? = null) {
+    /**
+     * A preview frame (sensor timestamp, and the sensor frame duration from its result when known). B33: returns the
+     * interval it counted (ns), or null when the frame counted none (in flight, after a pause, warm-up, a new run).
+     */
+    fun frame(timestampNs: Long, frameDurationNs: Long? = null): Long? {
         val prevSeen = lastSeenNs
-        if (prevSeen != null && timestampNs <= prevSeen) return
+        if (prevSeen != null && timestampNs <= prevSeen) return null
         lastSeenNs = timestampNs
         if (capturing.isNotEmpty()) {
             inFlightFrames++
-            return
+            return null
         }
         if (pausePending) {
             pausePending = false
@@ -111,14 +114,14 @@ class PreviewLoadMeter(val targetFps: Int, private val windowNs: Long = 1_000_00
             window.clear()
             lastCountedNs = timestampNs
             warmupFrames++
-            return
+            return null
         }
         val prev = lastCountedNs
         lastCountedNs = timestampNs
         if (prev == null) {
             window.clear()
             window.addLast(timestampNs)
-            return
+            return null
         }
         val dt = timestampNs - prev
         resume?.let { r ->
@@ -142,10 +145,11 @@ class PreviewLoadMeter(val targetFps: Int, private val windowNs: Long = 1_000_00
                     window.clear()
                     window.addLast(timestampNs)
                 }
-                return
+                return null
             }
         }
         count(timestampNs, dt)
+        return dt
     }
 
     private fun count(timestampNs: Long, dt: Long) {
