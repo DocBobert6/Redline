@@ -3,11 +3,13 @@ package com.redline.camera.look
 import android.annotation.SuppressLint
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
+import android.opengl.EGL15
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
+import android.opengl.EGLSync
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.Matrix
@@ -23,6 +25,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * GPU look preview (B20). Owns an EGL14 / OpenGL ES 3 context on its own thread. The camera writes into a
@@ -59,7 +62,9 @@ class LookPreviewRenderer(private val listener: Listener) {
         val timerMethod: String? = null,
         val selfCheckMaxErrorSteps: Int? = null,
         /** B23b.1: every LUT format tried at start-up with its self-check result. */
-        val lutFormatsTried: String? = null
+        val lutFormatsTried: String? = null,
+        /** B33: the GL context's GPU priority as read back (high / medium / low), or why it is the default. */
+        val contextPriority: String? = null
     )
 
     data class Stats(
@@ -72,7 +77,9 @@ class LookPreviewRenderer(private val listener: Listener) {
         /** B23b.1: the size the LUT pass renders at (the view's size on screen, at most the camera buffer). */
         val renderSize: Dim? = null,
         /** B23b.1: the GL thread's nice value, read back. */
-        val glThreadNice: Int? = null
+        val glThreadNice: Int? = null,
+        /** B33: the window surface's swap interval (0: eglSwapBuffers never waits for the view to take the last frame). */
+        val swapInterval: Int? = null
     )
 
     private class Program(val id: Int) {
@@ -90,14 +97,32 @@ class LookPreviewRenderer(private val listener: Listener) {
     private val handler = Handler(thread.looper)
 
     // B23b.1: the GL thread draws every viewfinder frame; give it display priority (as a UI render thread) when allowed.
+    // B33: urgent display (-8, as SurfaceFlinger's and the camera HAL's frame threads) first, display (-4) when refused.
     @Volatile private var glNice: Int? = null
 
     init {
         handler.post {
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            if (runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }.isFailure) {
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+            }
             glNice = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
         }
     }
+
+    /**
+     * B33: the LUT pass is timed with EGL fences waited on this thread, so the GL thread never blocks on the GPU (the
+     * B23b.1 fence timing waited for the GPU to go idle and then for the draw, up to 100 ms when depth ran on the GPU,
+     * holding the camera's next buffer meanwhile). Started on first use.
+     */
+    private var timerThread: HandlerThread? = null
+    private var timerHandler: Handler? = null
+    private val asyncInFlight = AtomicBoolean(false)
+    private var eglFences = true
+    private var timingSession = 0
+    private var swapInterval: Int? = null
+    private var contextPriority: String? = null
+    private val queryValue = IntArray(1)
+    private val disjointValue = IntArray(1)
 
     // GL-thread state.
     private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -182,6 +207,9 @@ class LookPreviewRenderer(private val listener: Listener) {
                 check(surface != null && surface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed: ${eglError()}" }
                 window = surface
                 makeCurrent(window)
+                // B33: swap interval 0 puts the view's buffer queue in async mode: when the UI is late taking a frame the
+                // next one replaces it instead of eglSwapBuffers blocking this thread (and with it the camera's buffers).
+                swapInterval = if (EGL14.eglSwapInterval(display, 0)) 0 else null
                 oesTex = newTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_LINEAR)
                 val cam = SurfaceTexture(oesTex)
                 cam.setDefaultBufferSize(size.width, size.height)
@@ -191,6 +219,7 @@ class LookPreviewRenderer(private val listener: Listener) {
                 renderSize = out
                 timing.reset()
                 overhead.reset()
+                timingSession++
                 sessionStartFrame = frameIndex
                 gpuResults = 0
                 gpuDisjoint = 0
@@ -248,7 +277,7 @@ class LookPreviewRenderer(private val listener: Listener) {
             floatLinear = "GL_OES_texture_float_linear" in ext,
             halfFloatColorBuffer = "GL_EXT_color_buffer_half_float" in ext
         )
-        if (!es3) return base.copy(reason = "OpenGL ES 3.0+ required (context reports $version)")
+        if (!es3) return base.copy(reason = "OpenGL ES 3.0+ required (context reports $version)", contextPriority = contextPriority)
         if (!base.externalEssl3) return base.copy(reason = "GL_OES_EGL_image_external_essl3 missing (camera texture in GLSL ES 3.00)")
         val loaded = try {
             loadLut()
@@ -265,8 +294,8 @@ class LookPreviewRenderer(private val listener: Listener) {
         }
         gpuTimer = "GL_EXT_disjoint_timer_query" in ext
         if (gpuTimer) GLES30.glGenQueries(QUERY_RING, queries, 0)
-        timerMethod = if (gpuTimer) TIMER_GPU else TIMER_CPU
-        return withLut.copy(ok = true, timerMethod = timerMethod)
+        timerMethod = if (gpuTimer) TIMER_GPU else cpuMethod()
+        return withLut.copy(ok = true, timerMethod = timerMethod, contextPriority = contextPriority)
     }
 
     private fun initEgl(): String? {
@@ -289,13 +318,41 @@ class LookPreviewRenderer(private val listener: Listener) {
             return "no EGL config for OpenGL ES 3 (window + pbuffer, RGBA8888)"
         }
         config = configs[0]
-        val ctx: EGLContext? = EGL14.eglCreateContext(
-            display,
-            config,
-            EGL14.EGL_NO_CONTEXT,
-            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
-            0
-        )
+        // B33: a high-priority context (EGL_IMG_context_priority) so the preview's pass is scheduled ahead of the depth
+        // model's GPU work and the UI's; a driver may grant less (read back) or refuse it (created without, as before).
+        val eglExt = EGL14.eglQueryString(display, EGL14.EGL_EXTENSIONS).orEmpty()
+        val wantHigh = "EGL_IMG_context_priority" in eglExt
+        var ctx: EGLContext? = if (wantHigh) {
+            EGL14.eglCreateContext(
+                display,
+                config,
+                EGL14.EGL_NO_CONTEXT,
+                intArrayOf(
+                    EGL14.EGL_CONTEXT_CLIENT_VERSION,
+                    3,
+                    EGL_CONTEXT_PRIORITY_LEVEL_IMG,
+                    EGL_CONTEXT_PRIORITY_HIGH_IMG,
+                    EGL14.EGL_NONE
+                ),
+                0
+            )
+        } else {
+            null
+        }
+        if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) {
+            contextPriority = if (wantHigh) "default (high refused: ${eglError()})" else "default (EGL_IMG_context_priority missing)"
+            ctx = EGL14.eglCreateContext(
+                display,
+                config,
+                EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
+                0
+            )
+        } else {
+            val v = IntArray(1)
+            val read = EGL14.eglQueryContext(display, ctx, EGL_CONTEXT_PRIORITY_LEVEL_IMG, v, 0)
+            contextPriority = if (read) priorityName(v[0]) else "requested high (not read back)"
+        }
         if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) return "OpenGL ES 3 context not created: ${eglError()}"
         context = ctx
         val pb: EGLSurface? =
@@ -520,7 +577,17 @@ class LookPreviewRenderer(private val listener: Listener) {
             if (now - lastStatsMs >= STATS_PERIOD_MS) {
                 lastStatsMs = now
                 val oh = if (gpuTimer) null else overhead.snapshot().p50Ms
-                val st = Stats(timing.snapshot(), timerMethod, displayStats.intervals, displayStats.dropped, oh, renderSize, glNice)
+                val st =
+                    Stats(
+                        timing.snapshot(),
+                        timerMethod,
+                        displayStats.intervals,
+                        displayStats.dropped,
+                        oh,
+                        renderSize,
+                        glNice,
+                        swapInterval
+                    )
                 listener.onStats(st)
             }
         } catch (t: Throwable) {
@@ -557,11 +624,87 @@ class LookPreviewRenderer(private val listener: Listener) {
             }
             queryPending[slot] = true
         } else if (frameIndex % CPU_SAMPLE_EVERY == 0L) {
-            fenceTimedDraw(p, l)
+            if (!eglFences || !asyncTimedDraw(p, l)) fenceTimedDraw(p, l)
         } else {
             draw(p, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex, l, strength)
         }
     }
+
+    /**
+     * B33: one sampled frame timed without blocking this thread: EGL fences before the pass, after it, and right after
+     * that (empty), waited in order on [timerThread]. The pass time is the gap between the first two signals as the timer
+     * thread sees them (it starts on the GPU, not from an idle GPU), the overhead the gap to the empty one. One sample in
+     * flight at a time; false (nothing drawn) when a fence cannot be created, which turns this method off for the session.
+     */
+    private fun asyncTimedDraw(p: Program, l: CubeLut): Boolean {
+        if (asyncInFlight.get()) {
+            draw(p, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex, l, strength)
+            return true
+        }
+        val th = timerHandler ?: startTimerThread()
+        val a = newEglFence()
+        if (a == null) {
+            eglFences = false
+            timerMethod = cpuMethod()
+            timing.reset()
+            overhead.reset()
+            return false
+        }
+        draw(p, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex, l, strength)
+        val b = newEglFence()
+        val c = newEglFence()
+        val d = display
+        if (b == null || c == null) {
+            listOfNotNull(a, b, c).forEach { EGL15.eglDestroySync(d, it) }
+            return true
+        }
+        asyncInFlight.set(true)
+        val session = timingSession
+        val posted = th.post {
+            try {
+                val okA = waitEglFence(d, a)
+                val ta = System.nanoTime()
+                val okB = okA && waitEglFence(d, b)
+                val tb = System.nanoTime()
+                val okC = okB && waitEglFence(d, c)
+                val tc = System.nanoTime()
+                if (okB) {
+                    val drawMs = (tb - ta) / 1e6
+                    val overMs = if (okC) (tc - tb) / 1e6 else null
+                    handler.post {
+                        if (session == timingSession) {
+                            timing.add(drawMs)
+                            overMs?.let { overhead.add(it) }
+                        }
+                    }
+                }
+            } finally {
+                runCatching { listOf(a, b, c).forEach { EGL15.eglDestroySync(d, it) } }
+                asyncInFlight.set(false)
+            }
+        }
+        if (!posted) {
+            listOf(a, b, c).forEach { EGL15.eglDestroySync(d, it) }
+            asyncInFlight.set(false)
+        }
+        return true
+    }
+
+    private fun startTimerThread(): Handler {
+        val t = HandlerThread("redline-gl-timer", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+        timerThread = t
+        return Handler(t.looper).also { timerHandler = it }
+    }
+
+    private fun newEglFence(): EGLSync? = runCatching {
+        EGL15.eglCreateSync(display, EGL15.EGL_SYNC_FENCE, EGL_ATTRIBS_NONE, 0)
+    }.getOrNull()?.takeIf { it != EGL15.EGL_NO_SYNC }
+
+    /** Waits for [sync] (no flush: eglSwapBuffers right after the draw flushes the GL thread's commands). */
+    private fun waitEglFence(d: EGLDisplay, sync: EGLSync): Boolean =
+        runCatching { EGL15.eglClientWaitSync(d, sync, 0, FENCE_TIMEOUT_NS) == EGL15.EGL_CONDITION_SATISFIED }.getOrDefault(false)
+
+    private fun cpuMethod(): String = if (eglFences) TIMER_CPU_ASYNC else TIMER_CPU
 
     /**
      * B23b.1: one sampled frame timed with GL fence syncs instead of glFinish: wait for the GPU to be idle, time an
@@ -590,8 +733,10 @@ class LookPreviewRenderer(private val listener: Listener) {
     }
 
     private fun collectQueries() {
-        val disjoint = IntArray(1).also { GLES30.glGetIntegerv(GL_GPU_DISJOINT_EXT, it, 0) }[0] != 0
-        val v = IntArray(1)
+        // B33: no allocation per frame on the preview path.
+        GLES30.glGetIntegerv(GL_GPU_DISJOINT_EXT, disjointValue, 0)
+        val disjoint = disjointValue[0] != 0
+        val v = queryValue
         for (i in 0 until QUERY_RING) {
             if (!queryPending[i]) continue
             GLES30.glGetQueryObjectuiv(queries[i], GLES30.GL_QUERY_RESULT_AVAILABLE, v, 0)
@@ -611,7 +756,7 @@ class LookPreviewRenderer(private val listener: Listener) {
         // the sparse glFinish estimate so the gate is always measured.
         if (gpuSamples == 0 && frameIndex - sessionStartFrame >= GPU_GRACE_FRAMES) {
             gpuTimer = false
-            timerMethod = "$TIMER_CPU (GPU timer gave no usable sample in $GPU_GRACE_FRAMES frames: " +
+            timerMethod = "${cpuMethod()} (GPU timer gave no usable sample in $GPU_GRACE_FRAMES frames: " +
                 "$gpuResults results, $gpuDisjoint disjoint)"
             queryPending.fill(false)
             timing.reset()
@@ -653,6 +798,9 @@ class LookPreviewRenderer(private val listener: Listener) {
         if (pbuffer != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, pbuffer)
         if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
         EGL14.eglReleaseThread()
+        timerThread?.quitSafely()
+        timerThread = null
+        timerHandler = null
         pbuffer = EGL14.EGL_NO_SURFACE
         context = EGL14.EGL_NO_CONTEXT
         display = EGL14.EGL_NO_DISPLAY
@@ -684,6 +832,23 @@ class LookPreviewRenderer(private val listener: Listener) {
         private const val TAG = "RedlineLook"
         const val TIMER_GPU = "GL_EXT_disjoint_timer_query"
         const val TIMER_CPU = "cpu_gl_fence_sync (glFenceSync + glClientWaitSync, every 15th frame)"
+
+        /** B33: fences waited on a helper thread; the GL thread does not wait. Starts with "cpu_" like [TIMER_CPU] (gate). */
+        const val TIMER_CPU_ASYNC = "cpu_egl_fence_async (EGL fences around the pass, waited on a helper thread, every 15th frame)"
+        private val EGL_ATTRIBS_NONE = longArrayOf(EGL14.EGL_NONE.toLong())
+
+        // EGL_IMG_context_priority (not in android.opengl.EGL14).
+        private const val EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100
+        private const val EGL_CONTEXT_PRIORITY_HIGH_IMG = 0x3101
+        private const val EGL_CONTEXT_PRIORITY_MEDIUM_IMG = 0x3102
+        private const val EGL_CONTEXT_PRIORITY_LOW_IMG = 0x3103
+
+        fun priorityName(v: Int): String = when (v) {
+            EGL_CONTEXT_PRIORITY_HIGH_IMG -> "high"
+            EGL_CONTEXT_PRIORITY_MEDIUM_IMG -> "medium"
+            EGL_CONTEXT_PRIORITY_LOW_IMG -> "low"
+            else -> "0x" + Integer.toHexString(v)
+        }
         private const val FENCE_TIMEOUT_NS = 100_000_000L
         private const val CPU_SAMPLE_EVERY = 15L
         private const val QUERY_RING = 4

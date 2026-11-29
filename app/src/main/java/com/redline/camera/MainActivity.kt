@@ -296,7 +296,8 @@ class MainActivity : ComponentActivity() {
                         lutFormat = caps.lutFormat,
                         timerMethod = caps.timerMethod,
                         selfCheckMaxErrorSteps = caps.selfCheckMaxErrorSteps,
-                        lutFormatsTried = caps.lutFormatsTried
+                        lutFormatsTried = caps.lutFormatsTried,
+                        contextPriority = caps.contextPriority
                     )
                 }
                 syncCamera()
@@ -312,7 +313,8 @@ class MainActivity : ComponentActivity() {
                     displayDropped = stats.displayDropped,
                     timerOverheadP50Ms = stats.timerOverheadP50Ms,
                     renderSize = stats.renderSize?.toString(),
-                    glThreadNice = stats.glThreadNice
+                    glThreadNice = stats.glThreadNice,
+                    swapInterval = stats.swapInterval
                 )
             }
         }

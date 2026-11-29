@@ -80,7 +80,10 @@ data class LookPreviewReport(
     val timerOverheadP50Ms: Double? = null,
     val renderSize: String? = null,
     val glThreadNice: Int? = null,
-    val lutFormatsTried: String? = null
+    val lutFormatsTried: String? = null,
+    /** B33: the GL context's GPU priority (read back) and the window surface's swap interval. */
+    val contextPriority: String? = null,
+    val swapInterval: Int? = null
 ) {
     /** On, available and not failed at runtime: what the viewfinder renders through when the camera is open. */
     val enabled: Boolean get() = userSetting && available == true && runtimeError == null
@@ -134,6 +137,8 @@ data class LookPreviewReport(
         "timer_overhead_ms_p50" to timerOverheadP50Ms?.let { round3(it) },
         "render_size" to renderSize,
         "gl_thread_nice" to glThreadNice,
+        "gl_context_priority" to contextPriority,
+        "swap_interval" to swapInterval,
         "display_frames" to displayFrames,
         "display_dropped" to displayDropped,
         "gate" to linkedMapOf("lut_le_8_ms" to gateLutLe8Ms)
