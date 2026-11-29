@@ -384,7 +384,7 @@ class MainActivity : ComponentActivity() {
         update { s -> s.copy(video = change(s.video)) }
     }
 
-    private fun videoAvailable(): Boolean = videoSetting && permissionGranted.value
+    private fun videoAvailable(): Boolean = !VideoReport.PARKED && videoSetting && permissionGranted.value
 
     private fun toggleVideoMode() {
         if (recordingSince.value != null) return

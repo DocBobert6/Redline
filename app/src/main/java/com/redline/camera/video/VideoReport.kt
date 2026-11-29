@@ -143,6 +143,10 @@ data class VideoReport(
     companion object {
         /** B40: video is available by default wherever the capability profile allows a session. */
         const val DEFAULT_ON = true
+
+        // Video is parked while photos are finished (2026-11-29). The code stays; PARKED hides
+        // the PHOTO/VIDEO switch and the Info card, and no video session is opened.
+        const val PARKED = true
         const val GATE_MS = 12.0
         const val GATE_MIN_FRAMES = 100
         private const val MAX_ERRORS = 10

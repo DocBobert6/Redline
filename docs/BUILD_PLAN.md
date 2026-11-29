@@ -58,6 +58,8 @@ Status key: `[ ]` to do, `[~]` in progress, `[x]` done.
 
 ## Phase 4: Video (`v0.4.x`)
 
+Parked 2026-11-29 to finish photos first. B40 is merged (4K30 HEVC, flat curve, float GPU chain, Standard look) but hidden in the app (`VideoReport.PARKED`); its chain gate is not yet judged (9 fence samples on the baseline device profile: p50 11.5 ms, p95 21.4 ms). Resume with the chain timing fix, then B41.
+
 | Build | Tag | Scope | Acceptance gate |
 | --- | --- | --- | --- |
 | [ ] B40 | `v0.4.0-alpha.1` | Video session, flat ISP tonemap curve, GPU chain (float textures), MediaCodec HEVC 4K30 | Chain <= 12 ms per 4K frame |

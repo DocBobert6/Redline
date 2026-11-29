@@ -28,6 +28,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -77,6 +78,7 @@ class VideoRecordTest {
 
     @Test
     fun recordsThreeSecondsToAPlayableMp4() {
+        Assume.assumeFalse("video parked", com.redline.camera.video.VideoReport.PARKED)
         val pkg = context.packageName
         instrumentation.uiAutomation.grantRuntimePermission(pkg, Manifest.permission.CAMERA)
         instrumentation.uiAutomation.grantRuntimePermission(pkg, Manifest.permission.RECORD_AUDIO)
