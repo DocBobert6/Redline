@@ -888,6 +888,15 @@ void bench(int reps) {
                 const std::string err = redline::bokehRender(im.data(), w, h, static_cast<std::size_t>(w) * 4, t, d, p, st);
                 check(err.empty() && st.applied, "bench render");
                 if (st.totalMs < best.totalMs) best = st;
+                // BENCH_DUMP=prefix: the output RGBA of each case (first thread count, last rep), for old/new comparisons
+                if (const char* e = std::getenv("BENCH_DUMP"))
+                    if (threads == threadList.front() && r == reps - 1) {
+                        const std::string path = std::string(e) + "_" + std::to_string(c.focal) + ".rgba";
+                        if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                            std::fwrite(im.data(), 1, im.size(), f);
+                            std::fclose(f);
+                        }
+                    }
             }
             const redline::BokehStats& st = best;
             std::printf("bench %2dmm f/%.1f s=%.1fm threads %d: total %6.0f ms | map %4.0f (guide %3.0f gf %4.0f up %3.0f) invert %3.0f rear %3.0f | "
