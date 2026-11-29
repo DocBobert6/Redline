@@ -355,4 +355,40 @@ class DofMathTest {
         assertTrue(DofMath.tapStale(500L, locked = false, panShare = 0.6))
         assertTrue(!DofMath.tapStale(500L, locked = false, panShare = 0.3))
     }
+
+    // B33.1: a close object (depth 0.8) on a background (0.1), no person; 60 x 40 depth grid.
+    private val cw = 60
+    private val ch = 40
+    private val closeDepth = FloatArray(cw * ch) { i -> if (i % cw in 20..39 && i / cw in 10..34) 0.8f else 0.1f }
+
+    private fun closeAf(m: Double) = DofMath.FocusDistance(m, DofMath.SOURCE_AF, 1.0 / m)
+
+    @Test
+    fun closeRangeBandAndChecks() {
+        val tol = DofMath.afToleranceDiopters(28.0, 13.1)
+        // beyond close range: nothing to do
+        val far = DofMath.closeRange(closeDepth, null, cw, ch, 0.5, 0.5, closeAf(1.0), 0.9, tol)
+        assertEquals(0.0, far.bandDiopters, 0.0)
+        assertNull(far.skip)
+        // on the object at 0.19 m: the band is the phone's depth of field, no skip
+        val on = DofMath.closeRange(closeDepth, null, cw, ch, 0.5, 0.5, closeAf(0.19), 0.6, tol)
+        assertEquals(tol, on.bandDiopters, 1e-12)
+        assertNull(on.skip)
+        assertEquals(0.0, on.mismatchDiopters!!, 1e-9)
+        // a non-person subject with the device run's confidence (0.47): saved sharp
+        val low = DofMath.closeRange(closeDepth, null, cw, ch, 0.5, 0.5, closeAf(0.19), 0.47, tol)
+        assertTrue(low.skip!!.startsWith(DofMath.SKIP_CLOSE_CONFIDENCE))
+        // a tap just off the object's top edge: the point's depth is the background, the AF window holds the object
+        val edge = DofMath.closeRange(closeDepth, null, cw, ch, 0.5, 9.0 / ch, closeAf(0.187), 0.6, tol)
+        assertTrue("skip: ${edge.skip}", edge.skip?.startsWith(DofMath.SKIP_CLOSE_MISMATCH) == true)
+        assertTrue(edge.mismatchDiopters!! > tol)
+        assertEquals("close-range focus depth mismatch", DofReport.skipKey(edge.skip!!))
+        // on a person (mask at the point): the matte handles the edges, only the band
+        val mask = FloatArray(cw * ch) { i -> if (closeDepth[i] > 0.5f) 1f else 0f }
+        val person = DofMath.closeRange(closeDepth, mask, cw, ch, 0.5, 0.5, closeAf(0.3), 0.4, tol)
+        assertNull(person.skip)
+        assertEquals(tol, person.bandDiopters, 1e-12)
+        // no AF reading: nothing
+        assertEquals(0.0, DofMath.closeRange(closeDepth, null, cw, ch, 0.5, 0.5, null, 0.9, tol).bandDiopters, 0.0)
+    }
 }

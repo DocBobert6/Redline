@@ -22,8 +22,10 @@ import com.redline.camera.nativebridge.RedlineNative
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -38,6 +40,14 @@ import java.util.concurrent.atomic.AtomicInteger
  * ([Job.replace]). The bokeh runs at the throttle nice ([VF_NICE], [VF_THREADS] threads) while the viewfinder is showing,
  * else at [WorkerGovernor.IDLE_NICE] with [MAX_THREADS]; its workers are pinned to the cores above the little cluster.
  * Queued shots beyond the first keep their pixels in an app-private spill file instead of memory.
+ *
+ * B33.1: the queue is a three-lane pipeline in shutter order: depth ([prepare]: the model on the GPU, the focus point;
+ * it does not wait for an idle capture pipeline) -> bokeh ([render], the CPU part, which waits for it) -> replace. The
+ * next shot's depth runs while the current one's bokeh does (at most one prepared shot waits for the bokeh lane), and
+ * the MediaStore rewrite runs while the next bokeh does. [DofReport.QUEUE_CAPACITY] counts every shot from [enqueue] to
+ * its record (waiting, in depth, waiting for the bokeh, in bokeh, being replaced): 4 in flight at most. While the
+ * viewfinder shows, the bokeh runs on the big cores (the set the hidden-viewfinder path pins) at [VF_NICE] with
+ * [VF_THREADS] threads, leaving a big core and every little core to the preview and the UI.
  *
  * Every failure leaves the sharp photo (our own render, never the camera JPEG) in place.
  */
@@ -69,12 +79,19 @@ class DofStage(context: Context, val depth: DepthService) {
 
     private val queueLock = Any()
     private val waiting = ArrayDeque<Job>()
-    private var running = false
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "redline-dof").apply { isDaemon = true } }
+    private val count = DofQueueCount(DofReport.QUEUE_CAPACITY)
+    private val depthLane = Executors.newSingleThreadExecutor { r -> Thread(r, "redline-dof").apply { isDaemon = true } }
+    private val bokehLane = Executors.newSingleThreadExecutor { r -> Thread(r, "redline-dof-bokeh").apply { isDaemon = true } }
+    private val saveLane = Executors.newSingleThreadExecutor { r -> Thread(r, "redline-dof-save").apply { isDaemon = true } }
+
+    /** B33.1: one prepared shot may wait for the bokeh lane; the depth lane holds the next until it is taken. */
+    private val handoff = Semaphore(1)
+    private val active = CopyOnWriteArrayList<Job>()
     private val spiller = Executors.newSingleThreadExecutor { r -> Thread(r, "redline-dof-spill").apply { isDaemon = true } }
     private val spillDir = File(app.cacheDir, SPILL_DIR)
 
-    @Volatile private var jobFpsMin: Double? = null
+    /** B33.1: the lowest preview fps while the current bokeh runs (the viewfinder thread budget reads it). */
+    @Volatile private var bokehFpsMin: Double? = null
 
     /** B33: the viewfinder budget's thread count ([DofMath.viewfinderThreads], capped at [VF_MAX_THREADS] since piece B). */
     @Volatile private var vfThreads: Int = VF_THREADS
@@ -99,10 +116,13 @@ class DofStage(context: Context, val depth: DepthService) {
     /** A preview fps reading: kept (as the window minimum) only while DOF work runs. */
     fun previewFps(v: Double) {
         if (busy) {
-            jobFpsMin = jobFpsMin?.let { minOf(it, v) } ?: v
+            for (j in active) j.fpsMin = j.fpsMin?.let { minOf(it, v) } ?: v
+            if (bokehRunning) bokehFpsMin = bokehFpsMin?.let { minOf(it, v) } ?: v
             update { it.fps(v) }
         }
     }
+
+    @Volatile private var bokehRunning = false
 
     /** What the save path knows about the shot. */
     data class Request(
@@ -150,6 +170,14 @@ class DofStage(context: Context, val depth: DepthService) {
         @Volatile internal var spillDone: CountDownLatch? = null
         internal val w = request.still.width
         internal val h = request.still.height
+
+        // B33.1: the pipeline's state for this shot
+        @Volatile internal var fpsMin: Double? = null
+        internal var depthAtMs = 0L
+        internal var preparedAtMs = 0L
+        internal var bokehAtMs = 0L
+        internal var req: Request? = null
+        internal var prep: Prepared? = null
     }
 
     /**
@@ -162,23 +190,22 @@ class DofStage(context: Context, val depth: DepthService) {
         val depthNow: Int
         val spill: Boolean
         synchronized(queueLock) {
-            if (waiting.size >= DofReport.QUEUE_CAPACITY) {
-                depthNow = -1
-                spill = false
-            } else {
-                spill = waiting.isNotEmpty() || running
+            spill = count.inFlight > 0
+            if (count.accept()) {
                 waiting.addLast(job)
-                depthNow = waiting.size + if (running) 1 else 0
+                depthNow = count.inFlight
+            } else {
+                depthNow = -1
             }
         }
         if (depthNow < 0) {
-            skip(job.request, "${DofReport.SKIP_QUEUE_FULL} (${DofReport.QUEUE_CAPACITY} waiting)", queued = false)
+            skip(job.request, "${DofReport.SKIP_QUEUE_FULL} (${DofReport.QUEUE_CAPACITY} in flight)", queued = false)
             update { it.overflowed() }
             return false
         }
         if (spill) spillAsync(job)
         update { it.enqueued(depthNow) }
-        worker.execute { drainOne() }
+        depthLane.execute { depthOne() }
         return true
     }
 
@@ -202,8 +229,8 @@ class DofStage(context: Context, val depth: DepthService) {
         }
     }
 
-    /** Jobs waiting or running. */
-    val queueDepth: Int get() = synchronized(queueLock) { waiting.size + if (running) 1 else 0 }
+    /** Jobs in flight (waiting, in depth, waiting for the bokeh, in bokeh, being replaced). */
+    val queueDepth: Int get() = synchronized(queueLock) { count.inFlight }
 
     // The waiting job's pixels to an app-private file (the next jobs wait anyway); restored when it runs.
     private fun spillAsync(job: Job) {
@@ -254,36 +281,18 @@ class DofStage(context: Context, val depth: DepthService) {
         }
     }
 
-    private fun drainOne() {
-        val job = synchronized(queueLock) {
-            waiting.removeFirstOrNull()?.also { running = true }
-        } ?: return
+    // B33.1 lane 1: depth (GPU) and the focus point, in shutter order; does not wait for an idle capture pipeline
+    private fun depthOne() {
+        val job = synchronized(queueLock) { waiting.removeFirstOrNull() } ?: return
+        job.depthAtMs = SystemClock.elapsedRealtime()
+        var still: Bitmap? = null
+        var handed = false
         try {
-            runJob(job)
-        } catch (t: Throwable) {
-            Log.w(TAG, "DOF job failed; the sharp photo stays", t)
-        } finally {
-            val d = synchronized(queueLock) {
-                running = false
-                waiting.size
+            still = restore(job)
+            if (still == null) {
+                skip(job.request, "${DofReport.SKIP_ERROR}: queued pixels lost", queued = true, sharpSaveMs = job.sharpSaveMs)
+                return
             }
-            update { it.depth(d) }
-        }
-    }
-
-    private fun runJob(job: Job) {
-        // rapid fire: run when the capture pipeline is idle (bounded wait, then at the throttle budget anyway)
-        val w0 = SystemClock.elapsedRealtime()
-        while (runCatching { pipelineBusy() }.getOrDefault(false) && SystemClock.elapsedRealtime() - w0 < MAX_IDLE_WAIT_MS) {
-            Thread.sleep(IDLE_POLL_MS)
-        }
-        val startedAt = SystemClock.elapsedRealtime()
-        val still = restore(job)
-        if (still == null) {
-            skip(job.request, "${DofReport.SKIP_ERROR}: queued pixels lost", queued = true, sharpSaveMs = job.sharpSaveMs)
-            return
-        }
-        try {
             if (!enabled) {
                 skip(job.request, "DOF turned off before it ran", queued = true, sharpSaveMs = job.sharpSaveMs)
                 return
@@ -294,18 +303,73 @@ class DofStage(context: Context, val depth: DepthService) {
                 threads = if (vf) vfThreads else MAX_THREADS,
                 nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE,
                 lowMemory = runCatching { lowMemory() }.getOrDefault(false),
-                // B33: no pinning while the viewfinder shows (the preview owns the big cores; the workers spread onto
-                // the little ones, which the pool's small tasks balance across)
-                bigCores = !vf
+                // B33.1: the big cores whether or not the viewfinder shows (3 threads leave one of the four to the preview)
+                bigCores = true
             )
-            jobFpsMin = null
-            val out = apply(r)
-            if (vf) vfThreads = DofMath.viewfinderThreads(jobFpsMin, vfThreads, VF_THREADS, VF_MAX_THREADS)
+            job.req = r
+            active.add(job)
+            job.prep = prepare(r)
+            job.preparedAtMs = SystemClock.elapsedRealtime()
+            handoff.acquire()
+            bokehLane.execute { bokehOne(job) }
+            handed = true
+        } catch (t: Throwable) {
+            Log.w(TAG, "DOF depth lane failed; the sharp photo stays", t)
+        } finally {
+            if (!handed) {
+                job.prep?.let { if (it.windowOpen) working.decrementAndGet() }
+                active.remove(job)
+                still?.recycle()
+                done(job)
+            }
+        }
+    }
+
+    // B33.1 lane 2: the bokeh (CPU), once the capture pipeline is idle (bounded wait, then at the throttle budget anyway)
+    private fun bokehOne(job: Job) {
+        handoff.release()
+        var handed = false
+        val r0 = job.req!!
+        try {
+            val w0 = SystemClock.elapsedRealtime()
+            while (runCatching { pipelineBusy() }.getOrDefault(false) && SystemClock.elapsedRealtime() - w0 < MAX_IDLE_WAIT_MS) {
+                Thread.sleep(IDLE_POLL_MS)
+            }
+            job.bokehAtMs = SystemClock.elapsedRealtime()
+            val vf = runCatching { viewfinderActive() }.getOrDefault(true)
+            val r = r0.copy(threads = if (vf) vfThreads else MAX_THREADS, nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE)
+            bokehFpsMin = null
+            bokehRunning = true
+            val out = try {
+                render(r, job.prep!!)
+            } finally {
+                bokehRunning = false
+            }
+            if (vf && out.shot?.bokehMs != null) {
+                vfThreads = DofMath.viewfinderThreads(bokehFpsMin, vfThreads, VF_THREADS, VF_MAX_THREADS)
+            }
+            saveLane.execute { saveOne(job, r, out, vf) }
+            handed = true
+        } catch (t: Throwable) {
+            Log.w(TAG, "DOF bokeh lane failed; the sharp photo stays", t)
+        } finally {
+            if (!handed) {
+                job.prep?.let { if (it.windowOpen) working.decrementAndGet() }
+                active.remove(job)
+                r0.still.recycle()
+                done(job)
+            }
+        }
+    }
+
+    // B33.1 lane 3: the MediaStore rewrite and the record
+    private fun saveOne(job: Job, r: Request, out: Outcome, vf: Boolean) {
+        try {
             var shot = out.shot ?: return
             if (shot.applied) {
                 val label = DofMath.label(shot.aperture)
                 val rr = try {
-                    job.replace(still, out.hdr, "simulated DOF $label")
+                    job.replace(r.still, out.hdr, "simulated DOF $label")
                 } catch (t: Throwable) {
                     ReplaceResult(false, 0, "${t.javaClass.simpleName}: ${t.message}")
                 }
@@ -317,58 +381,101 @@ class DofStage(context: Context, val depth: DepthService) {
                 )
             } else if (!out.depthHandled && r.keep) {
                 // the sidecar for re-edit, as a shot without DOF gets it
-                runCatching { depth.submit(still, r.rotation, r.base) }
+                runCatching { depth.submit(r.still, r.rotation, r.base) }
             }
             if (out.windowOpen) working.decrementAndGet()
+            active.remove(job)
             update {
                 it.record(
                     shot.copy(
                         queued = true,
-                        queueWaitMs = startedAt - job.enqueuedAtMs,
+                        queueWaitMs = job.depthAtMs - job.enqueuedAtMs,
+                        bokehWaitMs = job.bokehAtMs - job.preparedAtMs,
                         shutterToSavedMs = job.sharpSaveMs,
                         viewfinderActive = vf,
-                        previewFpsMin = jobFpsMin
+                        previewFpsMin = job.fpsMin
                     )
                 )
             }
+        } catch (t: Throwable) {
+            Log.w(TAG, "DOF replace failed; the sharp photo stays", t)
+            if (out.windowOpen && active.remove(job)) working.decrementAndGet()
         } finally {
-            still.recycle()
+            active.remove(job)
+            r.still.recycle()
+            done(job)
         }
+    }
+
+    private fun done(job: Job) {
+        val d = synchronized(queueLock) {
+            count.finish()
+            count.inFlight
+        }
+        job.prep = null
+        update { it.depth(d) }
     }
 
     /** [shot] null when DOF is off; [hdr] the (possibly recomputed) gain map; [depthHandled] the sidecar is on its way. */
     class Outcome(val shot: DofShot?, val hdr: ColourPipeline.HdrMap?, val depthHandled: Boolean, internal val windowOpen: Boolean)
 
     /** In place on [Request.still]. Never throws. Call [finish] once the photo is saved. */
-    fun apply(r: Request): Outcome {
-        if (!enabled) return Outcome(null, r.hdr, depthHandled = false, windowOpen = false)
+    fun apply(r: Request): Outcome = render(r, prepare(r))
+
+    /**
+     * B33.1: what [prepare] found for [render]: an [early] outcome (gated or skipped: render returns it), else the depth
+     * maps, the focus point and the close-range band. [windowOpen]: the preview-fps window was opened.
+     */
+    class Prepared internal constructor(
+        internal val early: Outcome?,
+        internal val windowOpen: Boolean,
+        internal val n: Float = 0f,
+        internal val t0: Long = 0L,
+        internal val maps: DepthService.SyncDepth? = null,
+        internal val choice: DofMath.FocusChoice? = null,
+        internal val close: DofMath.CloseRange? = null
+    )
+
+    private fun skipOutcome(
+        r: Request,
+        n: Float,
+        t0: Long,
+        reason: String,
+        handled: Boolean = false,
+        open: Boolean = false,
+        extra: (DofShot) -> DofShot = { it }
+    ) = Outcome(
+        extra(
+            DofShot(
+                base = r.base,
+                applied = false,
+                reason = reason,
+                aperture = n,
+                focalMm = r.focalMm,
+                focusDistanceM = r.focus.metres,
+                focusSource = r.focus.source,
+                phoneEquivalentAperture = r.phoneEquivalentAperture,
+                stageMs = SystemClock.elapsedRealtime() - t0
+            )
+        ),
+        r.hdr,
+        handled,
+        open
+    )
+
+    /** B33.1: the gates, depth (GPU) and the focus point for [r]. Never throws. */
+    fun prepare(r: Request): Prepared {
+        if (!enabled) return Prepared(Outcome(null, r.hdr, depthHandled = false, windowOpen = false), false)
         val n = r.aperture ?: aperture
         val t0 = SystemClock.elapsedRealtime()
-        fun skip(reason: String, handled: Boolean = false, open: Boolean = false, extra: (DofShot) -> DofShot = { it }) = Outcome(
-            extra(
-                DofShot(
-                    base = r.base,
-                    applied = false,
-                    reason = reason,
-                    aperture = n,
-                    focalMm = r.focalMm,
-                    focusDistanceM = r.focus.metres,
-                    focusSource = r.focus.source,
-                    phoneEquivalentAperture = r.phoneEquivalentAperture,
-                    stageMs = SystemClock.elapsedRealtime() - t0
-                )
-            ),
-            r.hdr,
-            handled,
-            open
-        )
+        fun skip(reason: String, handled: Boolean = false, open: Boolean = false, extra: (DofShot) -> DofShot = { it }) =
+            Prepared(skipOutcome(r, n, t0, reason, handled, open, extra), open)
         when {
             !r.keep -> return skip(DofReport.notKeptReason(r.stress))
             r.lowMemory -> return skip(DofReport.SKIP_MEMORY)
             r.tone == null -> return skip(DofReport.SKIP_NO_TONE)
             r.phoneEquivalentAperture == null -> return skip(DofReport.SKIP_NO_LENS)
         }
-        val tone: ColourPipeline.RenderTone = r.tone
         val phoneN: Double = r.phoneEquivalentAperture
         working.incrementAndGet()
         try {
@@ -393,6 +500,51 @@ class DofStage(context: Context, val depth: DepthService) {
             val point = choice.point
             val fx = choice.x
             val fy = choice.y
+            // B33.1: close range: the in-focus band, and a non-person subject saved sharp when its depth is not reliable
+            val close = DofMath.closeRange(
+                maps.depth,
+                maps.mask,
+                maps.width,
+                maps.height,
+                fx,
+                fy,
+                r.focus,
+                maps.confidence.toDouble(),
+                DofMath.afToleranceDiopters(r.focalMm, phoneN)
+            )
+            val withClose: (DofShot) -> DofShot = {
+                withDepth(it).copy(
+                    focusPoint = point,
+                    focusX = fx,
+                    focusY = fy,
+                    tapXy = r.tap,
+                    snapCheck = choice.snapCheck,
+                    focusBandDiopters = close.bandDiopters,
+                    closeMismatchDiopters = close.mismatchDiopters
+                )
+            }
+            close.skip?.let { return skip(it, handled = true, open = true, extra = withClose) }
+            return Prepared(null, true, n, t0, maps, choice, close)
+        } catch (t: Throwable) {
+            Log.w(TAG, "DOF depth failed; saving sharp", t)
+            return skip("${DofReport.SKIP_ERROR}: ${t.javaClass.simpleName}: ${t.message}", handled = true, open = true)
+        }
+    }
+
+    /** B33.1: the bokeh for [r] (the still [prepare] ran on) in place, and the gain map. Never throws. */
+    fun render(r: Request, p: Prepared): Outcome {
+        p.early?.let { return it }
+        val n = p.n
+        val t0 = p.t0
+        val maps = p.maps!!
+        val choice = p.choice!!
+        val close = p.close!!
+        val tone: ColourPipeline.RenderTone = r.tone!!
+        val phoneN: Double = r.phoneEquivalentAperture!!
+        val point = choice.point
+        val fx = choice.x
+        val fy = choice.y
+        try {
             // The sharp render for re-edit (a copy; the bokeh works in place on the still).
             val copy = try {
                 r.still.copy(Bitmap.Config.ARGB_8888, false)
@@ -406,7 +558,8 @@ class DofStage(context: Context, val depth: DepthService) {
                 focusDistanceM = r.focus.metres.toFloat(),
                 focusX = fx.toFloat(),
                 focusY = fy.toFloat(),
-                phoneEquivalentAperture = phoneN.toFloat()
+                phoneEquivalentAperture = phoneN.toFloat(),
+                focusBandDiopters = close.bandDiopters.toFloat()
             )
             val gain = gainIn(r.hdr)
             val gainOut = gain?.let { FloatArray(it.values.size) }
@@ -477,12 +630,14 @@ class DofStage(context: Context, val depth: DepthService) {
                 stagesMs = if (res.applied) res.stagesMs.mapValues { Math.round(it.value) } else null,
                 cpus = res.cpus.takeIf { res.applied },
                 workerNice = res.workerNice.takeIf { res.applied },
-                bigCores = res.bigCoresAvailable && r.bigCores
+                bigCores = res.bigCoresAvailable && r.bigCores,
+                focusBandDiopters = close.bandDiopters,
+                closeMismatchDiopters = close.mismatchDiopters
             )
             return Outcome(shot, hdr, depthHandled = true, windowOpen = true)
         } catch (t: Throwable) {
             Log.w(TAG, "DOF failed; saving sharp", t)
-            return skip("${DofReport.SKIP_ERROR}: ${t.javaClass.simpleName}: ${t.message}", handled = true, open = true)
+            return skipOutcome(r, n, t0, "${DofReport.SKIP_ERROR}: ${t.javaClass.simpleName}: ${t.message}", handled = true, open = true)
         }
     }
 
@@ -661,13 +816,17 @@ class DofStage(context: Context, val depth: DepthService) {
         const val VF_THREADS = 3
 
         /**
-         * B33 piece B: the viewfinder budget's ceiling. Piece A let a 4th thread in after a job that kept >= 29.7 fps, but
-         * that job's own dip is only seen after it (the budget falls back for the next one), and the device's 3-thread
-         * B31.1 run already dipped to 29.0. Until a device run shows 4 threads keep >= 29.5, the ceiling is the base:
-         * the viewfinder budget stays at 3 (4 with the viewfinder hidden, [MAX_THREADS]).
+         * B33 piece B capped the viewfinder budget at 3 (a 4th thread's own dip is only seen after its job). B33.1: the
+         * workers are on the big cores now (device run 2026-11-29: unpinned at nice 10 the bokeh took 858-2024 ms with
+         * the viewfinder up, 488 ms pinned at nice 5, and starving it bought no preview fps: the idle phase dropped the
+         * same single frames). The 4th thread is allowed again, only after a job whose preview fps minimum during its bokeh
+         * kept >= [DofMath.VF_FPS_HEADROOM]; one under [DofMath.VF_FPS_FLOOR] (29.5) puts the next job back on 3, which
+         * leaves one of the four big cores to the preview.
          */
-        const val VF_MAX_THREADS = VF_THREADS
-        const val VF_NICE = 10
+        const val VF_MAX_THREADS = 4
+
+        /** B33.1: the bokeh's nice while the viewfinder shows (was 10; the preview's GL thread runs at -8). */
+        const val VF_NICE = 5
 
         /** B31.1: how long a queued job waits for the capture pipeline to go idle before it runs anyway. */
         const val MAX_IDLE_WAIT_MS = 20_000L

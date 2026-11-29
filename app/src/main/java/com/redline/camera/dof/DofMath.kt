@@ -375,6 +375,78 @@ object DofMath {
         return phoneN * COC_FF_MM / (focalMm * focalMm) * 1000.0
     }
 
+    /** B33.1: AF distance at or below which a still counts as close range (the in-focus band and the checks below). */
+    const val CLOSE_RANGE_M = 0.5
+
+    /** B33.1: a close-range subject that is not a person needs at least this depth confidence (else saved sharp). */
+    const val CLOSE_MIN_CONFIDENCE = 0.5
+
+    /** B33.1: the AF window's half side as a share of the frame diagonal (the camera's own AF region, about). */
+    const val CLOSE_AF_WINDOW_DIAG = SNAP_BAND_DIAG
+
+    /** B33.1: the share of the AF window's depths below the content the close-range AF is taken to lock on (its nearest). */
+    const val CLOSE_NEAR_PCT = 0.9
+
+    const val SKIP_CLOSE_CONFIDENCE = "close-range depth not reliable"
+    const val SKIP_CLOSE_MISMATCH = "close-range focus depth mismatch"
+
+    /**
+     * B33.1: what a close-range still (AF at or under [CLOSE_RANGE_M]) needs before the bokeh. [bandDiopters]: the in-focus
+     * band handed to the bokeh (the phone's own depth of field, [afTolDiopters]: the depth within it of the focus plane
+     * stays sharp; 0 beyond close range). [skip]: the still is saved sharp, for a subject that is not a person (the
+     * focus point off the person mask) when the depth confidence is under [CLOSE_MIN_CONFIDENCE], or when the depth at
+     * the focus point disagrees with the AF: the AF at close range locks on the nearest content of its window (the
+     * [CLOSE_NEAR_PCT] depth within [CLOSE_AF_WINDOW_DIAG] of the point), and on the bokeh's affine scale (far 2 %
+     * percentile at infinity, that content at the AF distance) the focus point's own depth lies AF x |1 - (r_point - far)
+     * / (r_near - far)| diopters away from it; over [afTolDiopters] the plane the bokeh keeps sharp is not what the camera
+     * focused on (device run 2026-11-29: a tap on a close object's edge kept only a sliver of it sharp, the rest blurred).
+     */
+    data class CloseRange(val bandDiopters: Double, val skip: String? = null, val mismatchDiopters: Double? = null)
+
+    fun closeRange(
+        depth: FloatArray,
+        mask: FloatArray?,
+        w: Int,
+        h: Int,
+        fx: Double,
+        fy: Double,
+        focus: FocusDistance?,
+        confidence: Double,
+        afTolDiopters: Double
+    ): CloseRange {
+        val af = focus?.diopters
+        if (focus == null || focus.source == SOURCE_HYPERFOCAL || af == null || !af.isFinite() || af <= 0.0 ||
+            focus.metres > CLOSE_RANGE_M || w < 3 || h < 3 || depth.size < w * h
+        ) {
+            return CloseRange(0.0)
+        }
+        val onPerson = mask != null && mask.size >= w * h && windowMedian(mask, w, h, fx, fy) >= 0.5
+        if (onPerson) return CloseRange(afTolDiopters)
+        if (!(confidence >= CLOSE_MIN_CONFIDENCE)) {
+            return CloseRange(afTolDiopters, "$SKIP_CLOSE_CONFIDENCE (confidence %.2f < %.2f)".format(confidence, CLOSE_MIN_CONFIDENCE))
+        }
+        val rPoint = windowMedian(depth, w, h, fx, fy)
+        val far = percentile(depth, w * h, BG_PCT)
+        val diag = Math.hypot(w.toDouble(), h.toDouble())
+        val r = max(1, Math.round(CLOSE_AF_WINDOW_DIAG * diag).toInt())
+        val cx = Math.floor(fx * w).toInt().coerceIn(0, w - 1)
+        val cy = Math.floor(fy * h).toInt().coerceIn(0, h - 1)
+        val win = ArrayList<Float>()
+        for (y in max(0, cy - r)..minOf(h - 1, cy + r)) for (x in max(0, cx - r)..minOf(w - 1, cx + r)) win.add(depth[y * w + x])
+        win.sort()
+        val rNear = win[(CLOSE_NEAR_PCT * (win.size - 1)).toInt()].toDouble()
+        val ratio = max(rPoint - far, 0.0) / max(rNear - far, 1e-3)
+        val mismatch = af * abs(1.0 - ratio)
+        if (mismatch > afTolDiopters) {
+            return CloseRange(
+                afTolDiopters,
+                "$SKIP_CLOSE_MISMATCH (%.2f D > %.2f D)".format(mismatch, afTolDiopters),
+                mismatch
+            )
+        }
+        return CloseRange(afTolDiopters, mismatchDiopters = mismatch)
+    }
+
     /** B33: the preview fps minimum during a DOF job at or above which the next viewfinder job may take one more thread. */
     const val VF_FPS_HEADROOM = 29.7
 
