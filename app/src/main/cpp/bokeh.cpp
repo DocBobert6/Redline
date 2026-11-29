@@ -1483,8 +1483,8 @@ private:
         st_.edgeMs = msSince(te);
     }
 
-    // B33.1 (behind_sources in the reference): an excluded pixel's colour for the behind layers, the nearest clean
-    // behind cell's mean linear colour; false when the pixel is not excluded (or no clean cell exists)
+    // B33.1 (behind_sources in the reference): an excluded pixel's colour for the behind layers, its block's clean
+    // background mean (exclusionFill); false when the pixel is not excluded (or there is no clean block)
     bool exclFillAt(int x, int y, float* c) const {
         if (exclFill_.empty()) return false;
         const std::size_t i = static_cast<std::size_t>(y / fw_) * mw_ + x / fw_;
@@ -2680,7 +2680,7 @@ private:
     std::vector<double> rad_, rad2_;
     int mw_ = 0, mh_ = 0, w_ = 0, h_ = 0, kmax_ = 1, tilesW_ = 0, tilesH_ = 0, nc_ = 4;
     int fw_ = 1;  // B33.1: the working grid's cell size (px)
-    std::vector<unsigned char> excl_;  // B33.1: working cells whose behind sources take the clean background's colour
+    std::vector<unsigned char> excl_;  // B33.1: 1 = behind sources take the clean background's colour, 2 = a clean cell
     std::vector<float> exclFill_;      // B33.1: that colour per working cell (empty: none)
     std::vector<std::uint64_t> layerMask_, layerMaskB_, layerMaskF_;  // B33: all, behind (q > 0), front (q < 0)
     std::vector<float> uLut_[3];

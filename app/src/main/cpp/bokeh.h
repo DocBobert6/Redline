@@ -88,7 +88,8 @@ struct BokehStats {
     int threads = 0, workerNice = 0, callerNice = 0, regions = 0;
     std::uint64_t cpuMask = 0;        // CPUs the render ran on (bit per CPU id)
     bool bigCoresAvailable = false;
-    // B33.1: working cells whose pixels feed no behind layer (subject edge), full-res tiles the edge refinement re-ran
+    // B33.1: working cells whose behind sources took the clean background's colour (subject edge), full-res tiles the
+    // edge refinement re-ran
     int excludedCells = 0, edgeTiles = 0;
     double edgeMs = 0, exclMs = 0;  // B33.1: refinement + exclusion fill; the exclusion mask (inside the map stage)
 };
