@@ -330,4 +330,15 @@ class RapidFireTest {
         assertEquals(575L, waits["avg_wait_ms"])
         assertEquals(0, b.cameraJpegShots)
     }
+
+    @Test
+    fun previewKeepsACoreWhileTheViewfinderShows() {
+        val all = WorkerGovernor.budget(true, 1, 0, 8)
+        assertEquals(7, WorkerGovernor.reserveForPreview(all, viewfinderActive = true, cores = 8).threads)
+        assertEquals(8, WorkerGovernor.reserveForPreview(all, viewfinderActive = false, cores = 8).threads)
+        val loaded = WorkerGovernor.budget(true, 2, 1, 8)
+        assertEquals(loaded, WorkerGovernor.reserveForPreview(loaded, true, 8))
+        assertEquals(1, WorkerGovernor.reserveForPreview(WorkerBudget(2, 5, false), true, cores = 1).threads)
+        assertEquals(4, WorkerGovernor.reserveForPreview(WorkerBudget(4, 5, false), true, cores = 8).threads)
+    }
 }

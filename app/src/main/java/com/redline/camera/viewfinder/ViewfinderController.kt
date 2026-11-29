@@ -342,14 +342,18 @@ class ViewfinderController(
     /** B23b.1: loaded from a backlog of two until the queue is empty (see [GovernorLatch]). */
     private val governorLatch = GovernorLatch()
 
-    private fun budget(maxThreads: Int): WorkerBudget = WorkerGovernor.budget(
+    private fun budget(maxThreads: Int): WorkerBudget = WorkerGovernor.reserveForPreview(
+        WorkerGovernor.budget(
+            viewfinderActive,
+            loadProcessing,
+            loadCapturing,
+            maxThreads,
+            governorLatch.latched,
+            loadBurstCapturing,
+            loadHoldingFill
+        ),
         viewfinderActive,
-        loadProcessing,
-        loadCapturing,
-        maxThreads,
-        governorLatch.latched,
-        loadBurstCapturing,
-        loadHoldingFill
+        renderThreads
     )
 
     /**
@@ -377,7 +381,8 @@ class ViewfinderController(
      * and at most [STAGED_MAX] shots are between render start and store end. MediaStore inserts keep the save order.
      */
     private val renderLane = GovernedLane("redline-render", { budget(renderThreads) }) { b, _ ->
-        colourPipeline?.threadLimit = if (b.loaded) b.threads else null
+        // B33: the limit also holds the preview's reserved core while the viewfinder shows ([WorkerGovernor.reserveForPreview]).
+        colourPipeline?.threadLimit = if (b.loaded || b.threads < renderThreads) b.threads else null
     }
 
     /** B23b.1: under load the store lane (JPEG encode, EXIF, MediaStore) runs [WorkerGovernor.STORE_NICE_STEP] nicer. */

@@ -76,7 +76,7 @@ class DofStage(context: Context, val depth: DepthService) {
 
     @Volatile private var jobFpsMin: Double? = null
 
-    /** B33: the viewfinder budget's thread count, adapted to the preview fps headroom ([DofMath.viewfinderThreads]). */
+    /** B33: the viewfinder budget's thread count ([DofMath.viewfinderThreads], capped at [VF_MAX_THREADS] since piece B). */
     @Volatile private var vfThreads: Int = VF_THREADS
 
     /** How long the save path waits for this shot's depth (the engine's GPU run is ~160 ms on the baseline phone). */
@@ -300,7 +300,7 @@ class DofStage(context: Context, val depth: DepthService) {
             )
             jobFpsMin = null
             val out = apply(r)
-            if (vf) vfThreads = DofMath.viewfinderThreads(jobFpsMin, vfThreads, VF_THREADS, MAX_THREADS)
+            if (vf) vfThreads = DofMath.viewfinderThreads(jobFpsMin, vfThreads, VF_THREADS, VF_MAX_THREADS)
             var shot = out.shot ?: return
             if (shot.applied) {
                 val label = DofMath.label(shot.aperture)
@@ -656,9 +656,17 @@ class DofStage(context: Context, val depth: DepthService) {
 
         /**
          * B31.1: the throttle budget while the viewfinder is showing (the preview's threads win every contended core).
-         * B33: the starting count; one more thread once a job kept the preview fps headroom ([DofMath.viewfinderThreads]).
+         * B33: the starting count ([DofMath.viewfinderThreads] may add one only up to [VF_MAX_THREADS]).
          */
         const val VF_THREADS = 3
+
+        /**
+         * B33 piece B: the viewfinder budget's ceiling. Piece A let a 4th thread in after a job that kept >= 29.7 fps, but
+         * that job's own dip is only seen after it (the budget falls back for the next one), and the device's 3-thread
+         * B31.1 run already dipped to 29.0. Until a device run shows 4 threads keep >= 29.5, the ceiling is the base:
+         * the viewfinder budget stays at 3 (4 with the viewfinder hidden, [MAX_THREADS]).
+         */
+        const val VF_MAX_THREADS = VF_THREADS
         const val VF_NICE = 10
 
         /** B31.1: how long a queued job waits for the capture pipeline to go idle before it runs anyway. */

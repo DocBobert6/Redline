@@ -61,6 +61,22 @@ object WorkerGovernor {
         }
     }
 
+    /**
+     * B33: cores kept free for the preview while the viewfinder shows (camera HAL, the GL look pass, the UI's render
+     * thread): a render at every core at nice 5 left the preview's threads waiting behind it for a slice now and then.
+     */
+    const val PREVIEW_RESERVED_CORES = 1
+
+    /**
+     * B33: [b] with at most [cores] - [PREVIEW_RESERVED_CORES] threads while [viewfinderActive] (never below 1); unchanged
+     * with the viewfinder hidden, so the unhurried save time without a preview is as before.
+     */
+    fun reserveForPreview(b: WorkerBudget, viewfinderActive: Boolean, cores: Int): WorkerBudget {
+        if (!viewfinderActive) return b
+        val cap = max(1, cores - PREVIEW_RESERVED_CORES)
+        return if (b.threads > cap) b.copy(threads = cap) else b
+    }
+
     /** B23c: how full the RAW holding queue is (0..1); 0 when it has no room at all (the router then uses the JPEG). */
     fun holdingFill(singlesHeld: Int, capacity: Int): Double = if (capacity <= 0) 0.0 else singlesHeld.toDouble() / capacity
 
