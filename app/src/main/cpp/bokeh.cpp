@@ -2076,12 +2076,22 @@ private:
                 parallelRows(static_cast<int>(starts.size()) - 1, ex_, [&](int ga, int gb) {
                     for (int i = starts[static_cast<std::size_t>(ga)]; i < starts[static_cast<std::size_t>(gb)]; ++i) {
                         const std::size_t row = static_cast<std::size_t>(cellY_[static_cast<std::size_t>(Y0 + i)]) * gw;
-                        for (int x = 0; x < w_; ++x) {
-                            const std::size_t gi = static_cast<std::size_t>(i) * w_ + x;
-                            const std::size_t ci = row + cellX_[static_cast<std::size_t>(x)];
-                            gSum_[ci] += gBand[gi];
-                            ++gCnt_[ci];
-                            gTouch_[ci] |= tBand[gi];
+                        const float* gr = gBand.data() + static_cast<std::size_t>(i) * w_;
+                        const std::uint8_t* tr = tBand.data() + static_cast<std::size_t>(i) * w_;
+                        // runs of pixels in the same cell summed first (4 wide on the quarter grid)
+                        for (int x = 0; x < w_;) {
+                            const int cx = cellX_[static_cast<std::size_t>(x)];
+                            double sum = 0.0;
+                            int n = 0;
+                            std::uint8_t t = 0;
+                            for (; x < w_ && cellX_[static_cast<std::size_t>(x)] == cx; ++x, ++n) {
+                                sum += gr[x];
+                                t |= tr[x];
+                            }
+                            const std::size_t ci = row + static_cast<std::size_t>(cx);
+                            gSum_[ci] += sum;
+                            gCnt_[ci] += n;
+                            gTouch_[ci] |= t;
                         }
                     }
                 });

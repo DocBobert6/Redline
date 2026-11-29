@@ -863,7 +863,7 @@ void bench(int reps) {
     struct Case {
         int focal;
         float n, s;
-    } cases[] = {{50, 2.8f, 1.5f}, {24, 2.8f, 1.0f}, {35, 2.8f, 1.2f}, {70, 2.8f, 2.0f}};
+    } cases[] = {{50, 2.8f, 1.5f}, {24, 2.8f, 1.0f}, {35, 2.8f, 1.2f}, {70, 2.8f, 2.0f}, {35, 2.8f, 0.6f}};  // the last: a near child (device run radius ~116 px)
     std::vector<int> threadList = {3, 4};
     if (const char* e = std::getenv("BENCH_THREADS")) {
         threadList.clear();
