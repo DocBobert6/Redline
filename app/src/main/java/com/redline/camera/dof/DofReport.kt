@@ -264,6 +264,7 @@ data class DofReport(
         const val SKIP_B13_STRESS = "B13 stress run shot (not kept)"
         const val SKIP_QUEUE_FULL = "DOF queue full"
         const val SKIP_NO_PHOTO = "photo not saved"
+
         /** B33.1: shots in flight at most (waiting, in depth, waiting for the bokeh, in bokeh, being replaced). */
         const val QUEUE_CAPACITY = 4
         const val SAVE_PATH_NOTE =

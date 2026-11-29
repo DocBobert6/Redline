@@ -415,8 +415,15 @@ object DofMath {
         afTolDiopters: Double
     ): CloseRange {
         val af = focus?.diopters
-        if (focus == null || focus.source == SOURCE_HYPERFOCAL || af == null || !af.isFinite() || af <= 0.0 ||
-            focus.metres > CLOSE_RANGE_M || w < 3 || h < 3 || depth.size < w * h
+        if (focus == null ||
+            focus.source == SOURCE_HYPERFOCAL ||
+            af == null ||
+            !af.isFinite() ||
+            af <= 0.0 ||
+            focus.metres > CLOSE_RANGE_M ||
+            w < 3 ||
+            h < 3 ||
+            depth.size < w * h
         ) {
             return CloseRange(0.0)
         }
