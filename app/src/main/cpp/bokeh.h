@@ -77,6 +77,7 @@ struct BokehStats {
     double fillMs = 0, gatherMs = 0, compositeMs = 0;  // summed over levels and bands
     // B31.1 stage timings (ms): guide box-down, guided filter, radius up-sample + layer masks, tone inversion tables,
     // occluded-background fill, band linearisation, tone re-applied, gain map out, write-back.
+    // B33: the tone curve is re-applied inside the write-back (toneMs stays 0, storeMs holds both).
     double guideMs = 0, guidedMs = 0, upsampleMs = 0, invertMs = 0, rearMs = 0, linMs = 0, toneMs = 0, gainMs = 0, storeMs = 0;
     bool front = false;               // pixels in front of the focus plane (the occluded-background fill ran)
     int threads = 0, workerNice = 0, callerNice = 0, regions = 0;
