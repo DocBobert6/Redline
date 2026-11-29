@@ -172,6 +172,10 @@ class MainActivity : ComponentActivity() {
     private val touchFocus = mutableStateOf<TouchFocusReport?>(null)
     private var histBitmap: Bitmap? = null
     private val histPixels = IntArray(HIST_W * HIST_H)
+
+    /** B33: shots in the processing queue (written by the camera listener) and the last histogram sample time. */
+    @Volatile private var saveDepth = 0
+    private var lastHistogramMs = 0L
     private var sensorManager: SensorManager? = null
     private var levelSensor: Sensor? = null
     private var levelRegistered = false
@@ -558,6 +562,7 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onQueueDepth(depth: Int) {
+            saveDepth = depth
             updateBurst { it.queue(depth) }
         }
 
@@ -1144,6 +1149,12 @@ class MainActivity : ComponentActivity() {
         if (!histogramOn.value || !streaming.value || screen.value != Screen.VIEWFINDER) return
         val v = previewView ?: return
         if (!v.isAttachedToWindow || !v.isAvailable) return
+        // B33: TextureView.getBitmap is a synchronous GPU read-back on the main and render threads; while shots save or
+        // the DOF stage runs (the GPU also runs depth) it samples once a second instead of four times.
+        val now = SystemClock.elapsedRealtime()
+        val busy = saveDepth > 0 || dofStage.busy
+        if (busy && now - lastHistogramMs < HISTOGRAM_BUSY_PERIOD_MS) return
+        lastHistogramMs = now
         val bmp = histBitmap ?: Bitmap.createBitmap(HIST_W, HIST_H, Bitmap.Config.ARGB_8888).also { histBitmap = it }
         runCatching { v.getBitmap(bmp) }.getOrNull() ?: return
         bmp.getPixels(histPixels, 0, HIST_W, 0, 0, HIST_W, HIST_H)
@@ -2092,6 +2103,7 @@ class MainActivity : ComponentActivity() {
 
         /** Histogram sample: 4 Hz from a 128x96 TextureView copy; the camera session and its 30 fps are untouched. */
         private const val HISTOGRAM_PERIOD_MS = 250L
+        private const val HISTOGRAM_BUSY_PERIOD_MS = 1_000L
         private const val HIST_W = 128
         private const val HIST_H = 96
         private const val HISTOGRAM_SOURCE =
