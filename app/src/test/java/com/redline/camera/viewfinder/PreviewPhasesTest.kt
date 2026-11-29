@@ -116,4 +116,46 @@ class PreviewPhasesTest {
         assertNull(m.frame(20 * frameNs))
         assertEquals(frameNs, m.frame(21 * frameNs))
     }
+
+    @Test
+    fun cameraDisplayDropsAndResubmitsPerPhase() {
+        val m = PreviewPhaseMeter(30)
+        var t = run(m, PreviewPhase.IDLE, 0, 40)
+        t += 2 * frameNs // one camera frame missing
+        m.frame(PreviewPhase.IDLE, t, 2 * frameNs)
+        run(m, PreviewPhase.IDLE, t, 10)
+        m.resubmit(PreviewPhase.IDLE, sent = true)
+        m.resubmit(PreviewPhase.IDLE, sent = false)
+        m.resubmit(PreviewPhase.DOF, sent = true)
+        // the GL thread saw 3 gaps in idle (1 is the camera's), none in DOF
+        val p = m.snapshot().withGlGaps(intArrayOf(3, 0, 0, 0))
+        val idle = p.phases.getValue(PreviewPhase.IDLE)
+        assertEquals(1, idle.dropped)
+        assertEquals(2, idle.displayDropped)
+        assertEquals(1, idle.resubmits)
+        assertEquals(1, idle.resubmitsSkipped)
+        assertEquals(1, p.phases.getValue(PreviewPhase.DOF).resubmits)
+        assertEquals(0, p.phases.getValue(PreviewPhase.DOF).displayDropped)
+        val map = idle.toMap()
+        assertEquals(1, map["camera_dropped"])
+        assertEquals(2, map["display_dropped"])
+        assertEquals(1, map["repeating_request_resubmits"])
+        // without GL readings the display field stays empty
+        assertNull(m.snapshot().phases.getValue(PreviewPhase.IDLE).displayDropped)
+        assertTrue(m.snapshot().withGlGaps(intArrayOf(0, 0, 0, 0)).phases.getValue(PreviewPhase.IDLE).displayDropped == 0)
+    }
+
+    @Test
+    fun repeatGateSkipsIdenticalRequests() {
+        val g = RepeatGate()
+        assertTrue(g.shouldSend(listOf(1, 1.37f, null), force = false))
+        // setZoom to the stop already selected: nothing changed, no re-issue
+        assertFalse(g.shouldSend(listOf(1, 1.37f, null), force = false))
+        // the resume behind a burst is always sent
+        assertTrue(g.shouldSend(listOf(1, 1.37f, null), force = true))
+        assertTrue(g.shouldSend(listOf(1, 1.96f, null), force = false))
+        g.reset()
+        assertTrue(g.shouldSend(listOf(1, 1.96f, null), force = false))
+        assertNotNull(g)
+    }
 }
