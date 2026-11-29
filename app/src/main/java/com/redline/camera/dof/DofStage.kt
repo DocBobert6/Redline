@@ -76,6 +76,9 @@ class DofStage(context: Context, val depth: DepthService) {
 
     @Volatile private var jobFpsMin: Double? = null
 
+    /** B33: the viewfinder budget's thread count, adapted to the preview fps headroom ([DofMath.viewfinderThreads]). */
+    @Volatile private var vfThreads: Int = VF_THREADS
+
     /** How long the save path waits for this shot's depth (the engine's GPU run is ~160 ms on the baseline phone). */
     @Volatile var syncTimeoutMs: Long = DepthService.SYNC_TIMEOUT_MS
 
@@ -288,12 +291,16 @@ class DofStage(context: Context, val depth: DepthService) {
             val vf = runCatching { viewfinderActive() }.getOrDefault(true)
             val r = job.request.copy(
                 still = still,
-                threads = if (vf) VF_THREADS else MAX_THREADS,
+                threads = if (vf) vfThreads else MAX_THREADS,
                 nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE,
-                lowMemory = runCatching { lowMemory() }.getOrDefault(false)
+                lowMemory = runCatching { lowMemory() }.getOrDefault(false),
+                // B33: no pinning while the viewfinder shows (the preview owns the big cores; the workers spread onto
+                // the little ones, which the pool's small tasks balance across)
+                bigCores = !vf
             )
             jobFpsMin = null
             val out = apply(r)
+            if (vf) vfThreads = DofMath.viewfinderThreads(jobFpsMin, vfThreads, VF_THREADS, MAX_THREADS)
             var shot = out.shot ?: return
             if (shot.applied) {
                 val label = DofMath.label(shot.aperture)
@@ -373,7 +380,16 @@ class DofStage(context: Context, val depth: DepthService) {
             if (!maps.usable) {
                 return skip("low confidence (%.2f < 0.35)".format(maps.confidence), handled = true, open = true, extra = withDepth)
             }
-            val choice = DofMath.chooseFocus(r.tap, r.tapStale, maps.depth, maps.mask, maps.width, maps.height, r.focus)
+            val choice = DofMath.chooseFocus(
+                r.tap,
+                r.tapStale,
+                maps.depth,
+                maps.mask,
+                maps.width,
+                maps.height,
+                r.focus,
+                DofMath.afToleranceDiopters(r.focalMm, phoneN)
+            )
             val point = choice.point
             val fx = choice.x
             val fy = choice.y
@@ -446,6 +462,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 tapDepth = choice.tapDepth,
                 personDepth = choice.personDepth,
                 personGapDiag = choice.personGapDiag,
+                snapCheck = choice.snapCheck,
                 phoneEquivalentAperture = phoneN,
                 confidence = maps.confidence.toDouble(),
                 depthMs = maps.depthMs,
@@ -637,7 +654,10 @@ class DofStage(context: Context, val depth: DepthService) {
         /** The DOF stage's own thread cap (viewfinder hidden). */
         const val MAX_THREADS = 4
 
-        /** B31.1: the throttle budget while the viewfinder is showing (the preview's threads win every contended core). */
+        /**
+         * B31.1: the throttle budget while the viewfinder is showing (the preview's threads win every contended core).
+         * B33: the starting count; one more thread once a job kept the preview fps headroom ([DofMath.viewfinderThreads]).
+         */
         const val VF_THREADS = 3
         const val VF_NICE = 10
 
