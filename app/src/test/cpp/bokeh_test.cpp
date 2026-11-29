@@ -828,10 +828,86 @@ void testNoHalo() {
     }
 }
 
+// B33: the host benchmark (`bokeh_test bench [reps]`): 4000 x 2667 RGBA with the quarter-res HDR gain map in and out
+// (as on the phone), 3 and 4 threads (BENCH_THREADS overrides, e.g. "1,3,4"), per-stage ms, the fastest of [reps].
+// Run it on an aarch64 build (glibc) for the closest host proxy of the phone's cores.
+void bench(int reps) {
+    const int w = 4000, h = 2667;
+    const float lo = -14, hi = 1;
+    const std::vector<float> tt = toneTable(1024, lo, hi);
+    redline::BokehTone t = tone(tt, lo, hi);
+    Scene s = makeScene(w, h, true);
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(w) * h; ++i) {
+        for (int c = 0; c < 3; ++c) rgba[i * 4 + c] = static_cast<std::uint8_t>(s.img[i * 3 + c] * 255.0f + 0.5f);
+        rgba[i * 4 + 3] = 255;
+    }
+    s.img.clear();
+    s.img.shrink_to_fit();
+    const int gw = (w + 3) / 4, gh = (h + 3) / 4;
+    std::vector<float> gain(static_cast<std::size_t>(gw) * gh, 0.0f), gainOut(gain.size());
+    for (int y = 0; y < gh; ++y)
+        for (int x = 0; x < gw; ++x) gain[static_cast<std::size_t>(y) * gw + x] = (x / 40 + y / 40) % 5 == 0 ? 1.5f : 0.0f;
+    t.kneeEv = -1.5f;
+    t.slope = 0.6f;
+    t.gainLog2 = gain.data();
+    t.gainW = gw;
+    t.gainH = gh;
+    t.gainOut = gainOut.data();
+    if (std::getenv("BENCH_NOGAIN") != nullptr) {
+        t.slope = 0.0f;
+        t.gainLog2 = nullptr;
+        t.gainOut = nullptr;
+    }
+    const redline::BokehDepth d = depthOf(s);
+    struct Case {
+        int focal;
+        float n, s;
+    } cases[] = {{50, 2.8f, 1.5f}, {24, 2.8f, 1.0f}, {35, 2.8f, 1.2f}, {70, 2.8f, 2.0f}};
+    std::vector<int> threadList = {3, 4};
+    if (const char* e = std::getenv("BENCH_THREADS")) {
+        threadList.clear();
+        for (const char* c = e; *c != 0; ++c)
+            if (*c >= '1' && *c <= '8') threadList.push_back(*c - '0');
+    }
+    std::printf("bench %dx%d, host cores %u, best of %d\n", w, h, std::thread::hardware_concurrency(), reps);
+    for (const Case& c : cases) {
+        for (int threads : threadList) {
+            redline::BokehStats best;
+            best.totalMs = 1e30;
+            for (int r = 0; r < reps; ++r) {
+                std::vector<std::uint8_t> im = rgba;
+                redline::BokehParams p = portrait(s);
+                p.focalMm = static_cast<float>(c.focal);
+                p.aperture = c.n;
+                p.focusM = c.s;
+                p.threads = threads;
+                if (const char* e = std::getenv("BENCH_BAND")) p.band = std::atoi(e);
+                if (const char* e = std::getenv("BENCH_NICE")) p.nice = std::atoi(e);
+                redline::BokehStats st;
+                const std::string err = redline::bokehRender(im.data(), w, h, static_cast<std::size_t>(w) * 4, t, d, p, st);
+                check(err.empty() && st.applied, "bench render");
+                if (st.totalMs < best.totalMs) best = st;
+            }
+            const redline::BokehStats& st = best;
+            std::printf("bench %2dmm f/%.1f s=%.1fm threads %d: total %6.0f ms | map %4.0f (guide %3.0f gf %4.0f up %3.0f) invert %3.0f rear %3.0f | "
+                        "levels %4.0f bands %4.0f | fill %4.0f gather %4.0f composite %4.0f lin %3.0f tone %3.0f gain %3.0f store %3.0f | "
+                        "max r %.0f, %d gathers, regions %d, peak %.0f MB\n",
+                        c.focal, static_cast<double>(c.n), static_cast<double>(c.s), threads, st.totalMs, st.mapMs, st.guideMs, st.guidedMs,
+                        st.upsampleMs, st.invertMs, st.rearMs, st.levelsMs, st.bandsMs, st.fillMs, st.gatherMs, st.compositeMs, st.linMs,
+                        st.toneMs, st.gainMs, st.storeMs, static_cast<double>(st.maxRadius), st.layers, st.regions, st.peakBytes / 1e6);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool quick = argc > 1 && std::string(argv[1]) == "quick";
+    if (argc > 1 && std::string(argv[1]) == "bench") {
+        bench(argc > 2 ? std::max(1, std::atoi(argv[2])) : 3);
+        return failures > 0 ? 1 : 0;
+    }
     testTable();
     testKernel();
     testScene();
