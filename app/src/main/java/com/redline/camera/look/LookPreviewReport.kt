@@ -75,6 +75,8 @@ data class LookPreviewReport(
     val timing: TimingSnapshot = TimingSnapshot(0, null, null, null),
     val displayFrames: Int? = null,
     val displayDropped: Int? = null,
+    /** B33.1: frame callbacks that found no new buffer (the draw skipped). */
+    val glNoNewBuffer: Int? = null,
     val strength: Float = 1f,
     /** B23b.1: the fence round trip measured with each CPU-side sample (median), the LUT pass size, GL thread nice. */
     val timerOverheadP50Ms: Double? = null,
@@ -141,6 +143,7 @@ data class LookPreviewReport(
         "swap_interval" to swapInterval,
         "display_frames" to displayFrames,
         "display_dropped" to displayDropped,
+        "gl_no_new_buffer" to glNoNewBuffer,
         "gate" to linkedMapOf("lut_le_8_ms" to gateLutLe8Ms)
     )
 

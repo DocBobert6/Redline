@@ -23,7 +23,12 @@ enum class PreviewPhase(val key: String) {
     }
 }
 
-/** B33: one phase's preview frames: intervals, drops, the worst interval and the 1 s fps readings (min and p5). */
+/**
+ * B33: one phase's preview frames: intervals, drops, the worst interval and the 1 s fps readings (min and p5).
+ * B33.1: [dropped] is the camera's (a SENSOR_TIMESTAMP gap over 1.5 frames: the frame never left the camera), reported
+ * again as camera_dropped beside [displayDropped] (a frame the camera delivered that the GL thread never drew: it took a
+ * newer buffer first) and [resubmits] (setRepeatingRequest calls in the phase; the HAL may skip a frame on each).
+ */
 data class PhaseFrames(
     val intervals: Int,
     val dropped: Int,
@@ -31,11 +36,18 @@ data class PhaseFrames(
     val fpsSamples: Int,
     val fpsMin: Double?,
     val fpsP5: Double?,
-    val seconds: Double
+    val seconds: Double,
+    val displayDropped: Int? = null,
+    val resubmits: Int = 0,
+    val resubmitsSkipped: Int = 0
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "frames" to intervals,
         "dropped" to dropped,
+        "camera_dropped" to dropped,
+        "display_dropped" to displayDropped,
+        "repeating_request_resubmits" to resubmits,
+        "repeating_request_identical_skipped" to resubmitsSkipped,
         "worst_interval_ms" to round2(worstIntervalMs),
         "fps_samples" to fpsSamples,
         "fps_min" to fpsMin?.let { round2(it) },
@@ -67,6 +79,13 @@ class PreviewPhaseMeter(val targetFps: Int, private val windowNs: Long = 1_000_0
     }
 
     private val acc = Array(PreviewPhase.entries.size) { Acc() }
+    private val resubmits = IntArray(PreviewPhase.entries.size)
+    private val skipped = IntArray(PreviewPhase.entries.size)
+
+    /** B33.1: a setRepeatingRequest issued ([sent]) or skipped as identical to the running one, in [phase]. */
+    fun resubmit(phase: PreviewPhase, sent: Boolean) {
+        if (sent) resubmits[phase.ordinal]++ else skipped[phase.ordinal]++
+    }
     private val window = ArrayDeque<Long>()
     private var windowPhase: PreviewPhase? = null
     private var sinceReading = 0
@@ -129,7 +148,9 @@ class PreviewPhaseMeter(val targetFps: Int, private val windowNs: Long = 1_000_0
             fpsSamples = a.samples,
             fpsMin = if (a.samples > 0) a.min else null,
             fpsP5 = p5,
-            seconds = a.totalNs / 1e9
+            seconds = a.totalNs / 1e9,
+            resubmits = resubmits[p.ordinal],
+            resubmitsSkipped = skipped[p.ordinal]
         )
     }
 
@@ -151,6 +172,15 @@ data class PreviewPhases(val phases: Map<PreviewPhase, PhaseFrames>) {
 
     val gatePassed: Boolean? get() = savingFpsMin?.let { it >= GATE_FPS }
 
+    /**
+     * B33.1: with the display drops per phase: the GL thread's timestamp gaps ([glGaps], indexed by [PreviewPhase.ordinal])
+     * less the camera's own (a frame the camera never delivered is a camera drop, not a display one).
+     */
+    fun withGlGaps(glGaps: IntArray?): PreviewPhases {
+        if (glGaps == null || glGaps.size < PreviewPhase.entries.size) return this
+        return PreviewPhases(phases.mapValues { (p, f) -> f.copy(displayDropped = maxOf(0, glGaps[p.ordinal] - f.dropped)) })
+    }
+
     fun toMap(): Map<String, Any?> {
         val out = linkedMapOf<String, Any?>()
         for (p in PreviewPhase.entries) out[p.key] = phases[p]?.toMap()
@@ -163,5 +193,26 @@ data class PreviewPhases(val phases: Map<PreviewPhase, PhaseFrames>) {
     companion object {
         const val GATE_FPS = 29.5
         val SAVING = listOf(PreviewPhase.CAPTURE, PreviewPhase.RENDER, PreviewPhase.DOF)
+    }
+}
+
+/**
+ * B33.1: the repeating preview request is re-issued only when what it sets changed ([key]: zoom, stabilization, touch
+ * region and AE lock, manual values, fps range, target, session) or when [force]d (a new session, the resume behind a
+ * burst). setZoom re-issued it on every stop selection, even the current one; on the device each re-issue can cost a
+ * preview frame (a single 67 ms interval).
+ */
+class RepeatGate {
+    private var last: Any? = null
+
+    /** True when the request must be sent; remembers [key] when it is. */
+    fun shouldSend(key: Any, force: Boolean): Boolean {
+        if (!force && key == last) return false
+        last = key
+        return true
+    }
+
+    fun reset() {
+        last = null
     }
 }

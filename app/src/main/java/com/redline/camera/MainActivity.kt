@@ -217,6 +217,9 @@ class MainActivity : ComponentActivity() {
     private enum class Attach { NONE, ATTACHING, ATTACHED }
 
     private lateinit var lookRenderer: LookPreviewRenderer
+
+    /** B33.1: the GL thread's timestamp gaps per preview phase (merged into viewfinder.preview_phases). */
+    @Volatile private var lastGlGaps: IntArray? = null
     private lateinit var prefs: SharedPreferences
     private var lookSetting = true
     private var lookStrength = 1f
@@ -318,9 +321,11 @@ class MainActivity : ComponentActivity() {
                     timerOverheadP50Ms = stats.timerOverheadP50Ms,
                     renderSize = stats.renderSize?.toString(),
                     glThreadNice = stats.glThreadNice,
-                    swapInterval = stats.swapInterval
+                    swapInterval = stats.swapInterval,
+                    glNoNewBuffer = stats.glNoNewBuffer
                 )
             }
+            lastGlGaps = stats.glGapsByPhase
         }
 
         override fun onRuntimeError(message: String) {
@@ -523,7 +528,7 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onPreviewPhases(phases: PreviewPhases) {
-            updateViewfinder { it.copy(phases = phases) }
+            updateViewfinder { it.copy(phases = phases.withGlGaps(lastGlGaps)) }
         }
 
         override fun onStreaming(setup: ViewfinderSetup, stabilization: Boolean) {
@@ -645,6 +650,7 @@ class MainActivity : ComponentActivity() {
         )
         colourPipeline.detailSettings = detailSetting
         lookRenderer = LookPreviewRenderer(lookListener)
+        lookRenderer.phaseOf = { controller.previewPhaseNow }
         lookRenderer.setStrength(lookStrength)
         // Start-up checks run in parallel with the profile load, so the camera can open on the right path at once.
         lookRenderer.prepare { loadLookLut() }

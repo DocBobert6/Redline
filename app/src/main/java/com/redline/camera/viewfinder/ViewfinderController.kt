@@ -430,6 +430,13 @@ class ViewfinderController(
     /** B33: the under-load meter's counted intervals split by phase. */
     private var phaseMeter = PreviewPhaseMeter(PreviewFps.TARGET)
 
+    /** B33.1: re-issues the repeating request only when what it sets changed ([repeat]). */
+    private val repeatGate = RepeatGate()
+
+    /** B33.1: the phase of the latest preview frame ([PreviewPhase.ordinal]; the GL thread tags its display drops). */
+    @Volatile var previewPhaseNow: Int = PreviewPhase.IDLE.ordinal
+        private set
+
     /** B33: depth or bokeh work for a saved shot is running ([setDof]; read per preview frame). */
     @Volatile private var dofBusy: () -> Boolean = { false }
     private var frameStats = FrameStats(PreviewFps.TARGET)
@@ -845,6 +852,7 @@ class ViewfinderController(
         if (device == camera) {
             device = null
             session = null
+            repeatGate.reset()
         }
         closedReason = DropReason.CAMERA_ERROR
         dropWaitingPresses(DropReason.CAMERA_ERROR)
@@ -913,6 +921,7 @@ class ViewfinderController(
     private fun rebuildSession(camera: CameraDevice, target: Surface) {
         runCatching { session?.close() }
         session = null
+        repeatGate.reset()
         createSession(camera, target, generation)
     }
 
@@ -2016,9 +2025,11 @@ class ViewfinderController(
             val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
             val warm = now - streamStartMs >= WARMUP_MS
             if (warm) frameStats.add(ts) else frameStats.breakRun()
+            val phaseNow = previewPhase()
+            previewPhaseNow = phaseNow.ordinal
             if (warm) {
                 val counted = loadMeter.frame(ts, result.get(CaptureResult.SENSOR_FRAME_DURATION))
-                phaseMeter.frame(previewPhase(), ts, counted)
+                phaseMeter.frame(phaseNow, ts, counted)
             } else {
                 phaseMeter.breakRun()
             }
@@ -2038,12 +2049,28 @@ class ViewfinderController(
      * (Re)issues the repeating preview request with the current zoom and stabilization. B23b.1 [afterBurst]: issued right
      * after a burst was queued, so the preview resumes behind it with AE, AF and the fixed fps range as set here (and a
      * 1/30 s frame duration when the AE range is fixed at 30); the under-load meter keeps its state.
+     * B33.1: skipped (counted per phase) when nothing it sets changed since the last one on this session ([RepeatGate]).
      */
     private fun repeat(afterBurst: Boolean = false) {
         val s = session ?: return
         val cam = device ?: return
         val su = setup ?: return
         val target = surface ?: return
+        val key = listOf(
+            System.identityHashCode(s),
+            System.identityHashCode(target),
+            System.identityHashCode(su),
+            zoomRatio,
+            stabilizationMode(),
+            touch.region,
+            touch.aeLock,
+            touch.locked,
+            manual
+        )
+        if (!repeatGate.shouldSend(key, force = afterBurst)) {
+            phaseMeter.resubmit(previewPhase(), sent = false)
+            return
+        }
         try {
             val req = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(target)
@@ -2060,6 +2087,7 @@ class ViewfinderController(
             val targetFps = su.aeFpsRange?.second ?: PreviewFps.TARGET
             if (afterBurst) {
                 s.setRepeatingRequest(req.build(), captureCallback, handler)
+                phaseMeter.resubmit(previewPhase(), sent = true)
                 return
             }
             if (frameStats.intervals == 0) frameStats = FrameStats(targetFps)
@@ -2069,9 +2097,11 @@ class ViewfinderController(
             phaseMeter = phaseMeter.takeIf { it.targetFps == targetFps } ?: PreviewPhaseMeter(targetFps)
             phaseMeter.breakRun()
             s.setRepeatingRequest(req.build(), captureCallback, handler)
+            phaseMeter.resubmit(previewPhase(), sent = true)
             listener.onStreaming(su, stabilization && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
         } catch (e: Exception) {
             Log.w(TAG, "setRepeatingRequest failed", e)
+            repeatGate.reset()
             // B23b.1: the re-issue after a burst is an optimisation; the running repeating request carries on without it.
             if (!afterBurst) listener.onError("preview request failed: ${e.javaClass.simpleName}")
         }
@@ -2350,6 +2380,7 @@ class ViewfinderController(
         val cam = device
         runCatching { session?.close() }
         session = null
+        repeatGate.reset()
         viewfinderActive = false
         closedReason = DropReason.LEFT_VIEWFINDER
         closeReaders(DropReason.LEFT_VIEWFINDER)

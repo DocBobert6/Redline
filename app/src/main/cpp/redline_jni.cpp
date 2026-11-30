@@ -1002,6 +1002,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     p.phoneN = l[5];
     p.farM = l[6];
     p.maxCoc = l[7];
+    if (ln.size() >= 10) p.focusBandD = l[9];  // B33.1: the in-focus band (diopters), 0 = none
     p.workMax = workMax > 0 ? workMax : p.workMax;
     p.threads = threads;
     p.nice = nice;

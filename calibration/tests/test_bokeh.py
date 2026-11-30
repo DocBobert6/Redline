@@ -134,6 +134,8 @@ def run_native(tool, tmp_path, img, depth, mask, tone, p: bk.Params, gain=None, 
             str(p.focal_mm), str(p.aperture), str(p.focus_m), str(p.focus_x), str(p.focus_y), str(p.phone_n),
             "0" if math.isinf(p.far_m) else str(p.far_m), str(p.max_coc), str(p.work_max), str(p.confidence), str(threads),
             str(tmp_path / "out.f32"), str(tmp_path / "rad.f32")]
+    if p.focus_band_d > 0:
+        args.append(str(p.focus_band_d))
     out = subprocess.run(args, capture_output=True, text=True, check=True).stdout.split()
     res = np.fromfile(tmp_path / "out.f32", np.float32).reshape(h, w, 3)
     return out, res
@@ -198,3 +200,109 @@ def test_no_halo_at_blurred_subject_edge(focal: int) -> None:
     r = bk.render(img2, depth, mask, t, p)
     assert np.abs(r.image - g.image)[grey_side].max() < 0.005
 
+
+
+def close_scene(shift: float = 0.0, w: int = 480, h: int = 320, seed: int = 5, dw: int = 48, dh: int = 32):
+    """B33.1 (device run 2026-11-29: a small dark object at ~0.2 m on a light speckled countertop, no person): a navy
+    rounded box on a light speckled background; the depth (48 x 32, 10 px per depth pixel, slightly soft) has the box
+    [shift] px larger (> 0) or smaller (< 0) than the image's, as a monocular depth edge sits off the image edge.
+    Returns (img, depth, subject mask at full res, distance outside the subject in px)."""
+    from scipy.ndimage import distance_transform_edt, gaussian_filter
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w]
+    img = np.full((h, w, 3), 0.72) + 0.06 * (rng.random((h, w, 1)) - 0.5)
+    img[rng.random((h, w)) < 0.02] = 0.3
+    cx, cy, ax, ay = w * 0.5, h * 0.55, w * 0.17, h * 0.33
+
+    def inside(x, y, s):
+        return (np.abs((x - cx) / (ax + s)) ** 4 + np.abs((y - cy) / (ay + s)) ** 4) < 1
+
+    subj = inside(xx + 0.5, yy + 0.5, 0.0)
+    img[subj] = np.array([0.10, 0.12, 0.26])
+    dy, dx = np.mgrid[0:dh, 0:dw]
+    sd = inside((dx + 0.5) * w / dw, (dy + 0.5) * h / dh, shift)
+    depth = gaussian_filter(np.where(sd, 0.9, 0.1 + 0.1 * dy / dh), 1.0)
+    return np.clip(img, 0, 1).astype(np.float32), depth.astype(np.float32), subj, distance_transform_edt(~subj)
+
+
+def close_params(work: int, band: float = 0.0) -> bk.Params:
+    return bk.Params(28, 2.8, 0.15, 0.5, 0.55, phone_n=13.0, confidence=0.9, work_max=work, max_coc=0.12, focus_band_d=band)
+
+
+@pytest.mark.parametrize("work", [1024, 160])
+def test_close_object_no_dark_halo(work: int) -> None:
+    """B33.1 (a): the depth edge 6 px inside the object: its rim pixels are labelled behind and, spread with the
+    background's large disc, laid a dark band of the object's colour 2-12 px around it (before: 2nd percentile 0.076-0.088
+    darker than the far background, mean 0.012-0.018). Behind sources at the subject's edge now carry the clean
+    background's colour."""
+    img, depth, subj, dout = close_scene(shift=-6)
+    r = bk.render(img, depth, None, tone_curve(), close_params(work))
+    assert r.applied and not r.stats["on_person"] and r.stats["excluded"] > 0
+    lum = r.image @ np.array([0.2126, 0.7152, 0.0722])
+    ring, far = (dout > 2) & (dout <= 12), dout > 60
+    assert lum[far].mean() - lum[ring].mean() < 0.004
+    assert lum[far].mean() - np.percentile(lum[ring], 2) < 0.03
+
+
+def boundary_offset(radius: np.ndarray, subj: np.ndarray) -> float:
+    """Mean |offset| (px) of the in-focus region's left and right ends (|radius| < 1 px) from the object's, middle rows."""
+    h, w = subj.shape
+    sharp = np.abs(radius) < 1
+    d = []
+    for y in range(int(h * 0.35), int(h * 0.75)):
+        xs = np.where(subj[y])[0]
+        xr = np.where(sharp[y, w // 4:3 * w // 4])[0] + w // 4
+        if len(xs) and len(xr):
+            d += [abs(xr[0] - xs[0]), abs(xr[-1] - xs[-1])]
+    return float(np.mean(d))
+
+
+@pytest.mark.parametrize("shift", [0.0, 6.0])
+def test_close_object_boundary_on_image_edge(shift: float) -> None:
+    """B33.1 (b): with the still 3x the working grid (as on the phone), the in-focus boundary followed the image edge only
+    to a working cell and the bilinear up-sample (before: 1.85 px (shift 0) and 1.59 px (shift 6) off the edge on
+    average); the full-res refinement puts it within about a pixel, and an interior pixel never turns blurred."""
+    img, depth, subj, _ = close_scene(shift=shift)
+    r = bk.render(img, depth, None, tone_curve(), close_params(160))
+    assert r.applied and r.stats["edge_tiles"] > 0
+    assert boundary_offset(r.radius, subj) < 1.2
+    from scipy.ndimage import distance_transform_edt
+    deep = distance_transform_edt(subj) > 8
+    assert np.abs(r.radius[deep]).max() < 1.0
+
+
+def test_focus_band_keeps_close_subject_sharp() -> None:
+    """B33.1 (c): at close range the app passes the phone's own depth of field as an in-focus band (diopters): a subject
+    whose depth wobbles about the focus plane stays sharp instead of blurring all but a sliver; far blur shrinks only by
+    the band."""
+    img, depth, subj, dout = close_scene(shift=6)
+    dh = depth.shape[0]
+    tilt = 0.12 * (np.arange(dh)[:, None] + 0.5 - 0.55 * dh) / (0.33 * dh)  # the box's top leans away, its base near
+    depth = np.where(depth > 0.5, depth + tilt, depth).astype(np.float32)
+    t = tone_curve()
+    r0 = bk.render(img, depth, None, t, close_params(1024))
+    r1 = bk.render(img, depth, None, t, close_params(1024, band=0.5))
+    s0 = (np.abs(r0.radius[subj]) < 1).mean()
+    s1 = (np.abs(r1.radius[subj]) < 1).mean()
+    assert s1 > max(0.9, s0 + 0.2), (s0, s1)
+    far = dout > 60
+    assert np.abs(r1.radius[far]).mean() > 0.85 * np.abs(r0.radius[far]).mean()
+
+
+@pytest.mark.parametrize("shift,work,band", [(-6.0, 160, 0.0), (0.0, 1024, 0.0), (6.0, 160, 0.5)])
+def test_native_parity_close_object(tmp_path, shift, work, band) -> None:
+    """B33.1: the behind-source exclusion, the full-res edge refinement and the focus band match the native code."""
+    tool = native("REDLINE_BOKEH_TOOL")
+    img, depth, _, _ = close_scene(shift=shift)
+    t = tone_curve()
+    p = close_params(work, band)
+    ref = bk.render(img, depth, None, t, p)
+    assert ref.applied
+    out, res = run_native(tool, tmp_path, img, depth, None, t, p)
+    assert out[1] == "1"
+    assert int(out[3]) == ref.stats["kmax"]
+    i = out.index("excluded")
+    assert int(out[i + 1]) == int(ref.stats["excl"].sum())
+    assert int(out[i + 3]) == ref.stats["edge_tiles"]
+    err = np.abs(res - ref.image)
+    assert err.max() < 2e-3, float(err.max())

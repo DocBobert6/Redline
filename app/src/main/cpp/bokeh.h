@@ -7,6 +7,8 @@
 //   grid -> tone curve inverted (plus the B25 HDR continuation for highlights) -> layered gather (9 rounded blades, faint
 //   rim, cat's-eye toward the corners wide open, 70 mm f/2.8 longitudinal CA) at reduced resolution for large radii ->
 //   back-to-front composite -> tone curve re-applied.
+// B33.1: optional in-focus band (BokehParams::focusBandD), subject-edge behind sources recoloured from the clean
+// background, full-res edge refinement of a non-person subject's in-focus boundary (see the reference).
 // Memory: levels down-sampled 4x and more are held whole (1/16 of the frame and less); full and half resolution are
 // processed in row bands with their halos, so no full-size float copy of the still exists.
 #pragma once
@@ -65,6 +67,9 @@ struct BokehParams {
     // (and the caller, for the render) are pinned to the cores above the little cluster (Linux; ignored elsewhere).
     int nice = kBokehInheritNice;
     bool bigCores = false;
+    // B33.1: half-width (diopters) of the in-focus band around the focus depth, taken off the defocus (0: none). The app
+    // passes the phone's own depth of field at close range only.
+    float focusBandD = 0.0f;
 };
 
 struct BokehStats {
@@ -83,6 +88,10 @@ struct BokehStats {
     int threads = 0, workerNice = 0, callerNice = 0, regions = 0;
     std::uint64_t cpuMask = 0;        // CPUs the render ran on (bit per CPU id)
     bool bigCoresAvailable = false;
+    // B33.1: working cells whose behind sources took the clean background's colour (subject edge), full-res tiles the
+    // edge refinement re-ran
+    int excludedCells = 0, edgeTiles = 0;
+    double edgeMs = 0, exclMs = 0;  // B33.1: refinement + exclusion fill; the exclusion mask (inside the map stage)
 };
 
 /** In place on RGBA8 (alpha kept). Empty string = success (applied or gated; see stats), else an error. */

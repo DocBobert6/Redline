@@ -79,7 +79,14 @@ class LookPreviewRenderer(private val listener: Listener) {
         /** B23b.1: the GL thread's nice value, read back. */
         val glThreadNice: Int? = null,
         /** B33: the window surface's swap interval (0: eglSwapBuffers never waits for the view to take the last frame). */
-        val swapInterval: Int? = null
+        val swapInterval: Int? = null,
+        /**
+         * B33.1: per preview phase ([com.redline.camera.viewfinder.PreviewPhase.ordinal]): gaps (1.5-4.5 frames) in the
+         * SurfaceTexture timestamps the GL thread consumed, i.e. frames it never drew (camera drops included; the
+         * report takes the camera's own gaps off), and frame callbacks that found no new buffer (draw skipped).
+         */
+        val glGapsByPhase: IntArray? = null,
+        val glNoNewBuffer: Int = 0
     )
 
     private class Program(val id: Int) {
@@ -162,6 +169,13 @@ class LookPreviewRenderer(private val listener: Listener) {
     private val timing = LutTimingStats()
     private val overhead = LutTimingStats(window = 200)
     private var displayStats = FrameStats(DEFAULT_FPS)
+
+    /** B33.1: the preview phase the camera thread saw last (ordinal), for tagging the GL thread's gaps. */
+    @Volatile var phaseOf: () -> Int = { 0 }
+    private val glGaps = IntArray(PHASES)
+    private var glNoNewBuffer = 0
+    private var lastCamTs = 0L
+    private var frameNs = 1_000_000_000L / DEFAULT_FPS
     private var attachedAtMs = 0L
     private var lastStatsMs = 0L
 
@@ -225,6 +239,8 @@ class LookPreviewRenderer(private val listener: Listener) {
                 gpuDisjoint = 0
                 gpuSamples = 0
                 displayStats = FrameStats(expectedFps)
+                frameNs = 1_000_000_000L / expectedFps.coerceAtLeast(1)
+                lastCamTs = 0L
                 attachedAtMs = SystemClock.elapsedRealtime()
                 lastStatsMs = attachedAtMs
                 done(cam, null)
@@ -568,9 +584,23 @@ class LookPreviewRenderer(private val listener: Listener) {
         try {
             makeCurrent(window)
             cam.updateTexImage()
-            cam.getTransformMatrix(texMatrix)
+            val ts = cam.timestamp
             val now = SystemClock.elapsedRealtime()
-            if (now - attachedAtMs >= WARMUP_MS) displayStats.add(cam.timestamp) else displayStats.breakRun()
+            // B33.1: a callback whose buffer an earlier draw already took: nothing new to draw (no second pass and swap)
+            if (ts != 0L && ts == lastCamTs) {
+                glNoNewBuffer++
+                return
+            }
+            if (lastCamTs != 0L && now - attachedAtMs >= WARMUP_MS) {
+                val gap = ts - lastCamTs
+                if (gap * 2 > frameNs * 3 && gap * 2 <= frameNs * 9) {
+                    val ph = runCatching { phaseOf() }.getOrDefault(0)
+                    if (ph in 0 until PHASES) glGaps[ph]++
+                }
+            }
+            lastCamTs = ts
+            cam.getTransformMatrix(texMatrix)
+            if (now - attachedAtMs >= WARMUP_MS) displayStats.add(ts) else displayStats.breakRun()
             GLES30.glViewport(0, 0, renderSize.width, renderSize.height)
             timedDraw(p, l)
             if (!EGL14.eglSwapBuffers(display, window)) throw IllegalStateException("eglSwapBuffers failed: ${eglError()}")
@@ -586,7 +616,9 @@ class LookPreviewRenderer(private val listener: Listener) {
                         oh,
                         renderSize,
                         glNice,
-                        swapInterval
+                        swapInterval,
+                        glGaps.copyOf(),
+                        glNoNewBuffer
                     )
                 listener.onStats(st)
             }
@@ -859,6 +891,7 @@ class LookPreviewRenderer(private val listener: Listener) {
         private val COMPACT_FORMATS = setOf("RGB10A2", "RGBA8")
         private const val HALF_ONE: Short = 0x3C00
         private const val DEFAULT_FPS = 30
+        private const val PHASES = 4 // B33.1: PreviewPhase entries (idle, capture, render, dof)
         private const val WARMUP_MS = 2_000L
         private const val STATS_PERIOD_MS = 1_000L
 

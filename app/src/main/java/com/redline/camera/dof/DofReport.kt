@@ -36,8 +36,10 @@ data class DofShot(
     val delegate: String? = null,
     /** B31.1: the shot went to the background DOF queue (its sharp photo saved first). */
     val queued: Boolean = false,
-    /** B31.1: sharp photo saved to DOF work started (waiting for an idle pipeline and the shots ahead). */
+    /** B31.1: sharp photo saved to DOF work started (B33.1: to its depth started: the shots ahead). */
     val queueWaitMs: Long? = null,
+    /** B33.1: depth done to bokeh started (the bokeh ahead, then an idle capture pipeline). */
+    val bokehWaitMs: Long? = null,
     /** B31.1: shutter to the photo in MediaStore holding its final (blurred) pixels; null when it stayed sharp. */
     val timeToFinalMs: Long? = null,
     /** B31.1: the saved photo was replaced in place with the blurred render. */
@@ -52,7 +54,10 @@ data class DofShot(
     /** B31.1: the viewfinder was showing when the DOF work ran (throttled budget). */
     val viewfinderActive: Boolean? = null,
     /** B31.1: lowest preview fps seen while this shot's DOF work ran. */
-    val previewFpsMin: Double? = null
+    val previewFpsMin: Double? = null,
+    /** B33.1: the in-focus band handed to the bokeh (diopters; 0 beyond close range) and the close-range focus check. */
+    val focusBandDiopters: Double? = null,
+    val closeMismatchDiopters: Double? = null
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "base" to base,
@@ -83,6 +88,7 @@ data class DofShot(
         "delegate" to delegate,
         "queued" to queued,
         "queue_wait_ms" to queueWaitMs,
+        "bokeh_wait_ms" to bokehWaitMs,
         "time_to_final_ms" to timeToFinalMs,
         "replaced" to replaced,
         "replace_ms" to replaceMs,
@@ -92,7 +98,9 @@ data class DofShot(
         "worker_nice" to workerNice,
         "big_cores" to bigCores,
         "viewfinder_active" to viewfinderActive,
-        "preview_fps_min" to previewFpsMin?.let { Math.round(it * 10.0) / 10.0 }
+        "preview_fps_min" to previewFpsMin?.let { Math.round(it * 10.0) / 10.0 },
+        "focus_band_d" to focusBandDiopters?.let { r3(it) },
+        "close_mismatch_d" to closeMismatchDiopters?.let { r3(it) }
     )
 }
 
@@ -150,7 +158,9 @@ data class DofReport(
     val maxTimeToFinalMs: Long = 0,
     val totalTimeToFinalMs: Long = 0,
     /** B31.1: the sharp save (shutter to saved) of every shot DOF was on for: never waits for DOF. */
-    val maxSharpSaveMs: Long = 0
+    val maxSharpSaveMs: Long = 0,
+    /** B33.1: time to final of the last [TTF_KEEP] replaced shots (for the p50). */
+    val timesToFinal: List<Long> = emptyList()
 ) {
     fun record(s: DofShot): DofReport {
         val key = s.reason?.let { skipKey(it) }
@@ -165,6 +175,7 @@ data class DofReport(
             replaced = replaced + if (s.replaced) 1 else 0,
             maxTimeToFinalMs = if (s.replaced) maxOf(maxTimeToFinalMs, s.timeToFinalMs ?: 0) else maxTimeToFinalMs,
             totalTimeToFinalMs = totalTimeToFinalMs + if (s.replaced) s.timeToFinalMs ?: 0 else 0,
+            timesToFinal = if (s.replaced && s.timeToFinalMs != null) (timesToFinal + s.timeToFinalMs).takeLast(TTF_KEEP) else timesToFinal,
             maxSharpSaveMs = maxOf(maxSharpSaveMs, s.shutterToSavedMs ?: 0)
         )
     }
@@ -225,6 +236,7 @@ data class DofReport(
         "queue_capacity" to QUEUE_CAPACITY,
         "avg_time_to_final_ms" to if (replaced > 0) totalTimeToFinalMs / replaced else null,
         "max_time_to_final_ms" to if (replaced > 0) maxTimeToFinalMs else null,
+        "time_to_final_p50_ms" to p50(timesToFinal),
         "preview_fps_min_during_dof" to previewFpsMin?.let { Math.round(it * 10.0) / 10.0 },
         "preview_fps_samples_during_dof" to previewFpsSamples,
         "vignette" to vignetteNote,
@@ -237,6 +249,10 @@ data class DofReport(
     companion object {
         const val DEFAULT_ON = true
         const val RECENT = 10
+        const val TTF_KEEP = 100
+
+        /** B33.1: the median (lower of the two middle values), null when empty. */
+        fun p50(v: List<Long>): Long? = if (v.isEmpty()) null else v.sorted()[(v.size - 1) / 2]
         const val VIGNETTE_NOTE = "B24 vignette has no aperture input (one f/2.8 table per stop); the dial does not change it"
 
         const val SKIP_RAPID_FIRE = "rapid fire"
@@ -248,6 +264,8 @@ data class DofReport(
         const val SKIP_B13_STRESS = "B13 stress run shot (not kept)"
         const val SKIP_QUEUE_FULL = "DOF queue full"
         const val SKIP_NO_PHOTO = "photo not saved"
+
+        /** B33.1: shots in flight at most (waiting, in depth, waiting for the bokeh, in bokeh, being replaced). */
         const val QUEUE_CAPACITY = 4
         const val SAVE_PATH_NOTE =
             "the sharp photo is saved first (shutter to saved never waits for DOF); depth + bokeh run on the background DOF " +
@@ -277,3 +295,27 @@ data class DofReport(
 private fun r1(v: Double) = Math.round(v * 10.0) / 10.0
 
 private fun r3(v: Double) = Math.round(v * 1000.0) / 1000.0
+
+/**
+ * B33.1: the DOF queue's shots in flight, from enqueue to their record (B31.1 compared only the waiting ones with the
+ * capacity, so a running job made a depth of 5 against a capacity of 4: device run 2026-11-29). Not thread-safe (the
+ * stage holds its queue lock).
+ */
+class DofQueueCount(val capacity: Int) {
+    var inFlight = 0
+        private set
+    var maxInFlight = 0
+        private set
+
+    /** True when the shot is taken (then in flight until [finish]); false when [capacity] are already in flight. */
+    fun accept(): Boolean {
+        if (inFlight >= capacity) return false
+        inFlight++
+        maxInFlight = maxOf(maxInFlight, inFlight)
+        return true
+    }
+
+    fun finish() {
+        if (inFlight > 0) inFlight--
+    }
+}

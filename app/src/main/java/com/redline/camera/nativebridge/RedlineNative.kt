@@ -358,7 +358,9 @@ object RedlineNative {
         val focusY: Float = 0.5f,
         val phoneEquivalentAperture: Float,
         val farDistanceM: Float = 0f,
-        val maxCoc: Float = 0.08f
+        val maxCoc: Float = 0.08f,
+        /** B33.1: half-width (diopters) of the in-focus band taken off the defocus (0: none; close range only). */
+        val focusBandDiopters: Float = 0f
     )
 
     /**
@@ -463,7 +465,7 @@ object RedlineNative {
         check(load().loaded) { "native library not loaded: ${load().error}" }
         val lensV = floatArrayOf(
             lens.focalMm, lens.aperture, lens.focusDistanceM, lens.focusX, lens.focusY, lens.phoneEquivalentAperture,
-            lens.farDistanceM, lens.maxCoc, depth.confidence
+            lens.farDistanceM, lens.maxCoc, depth.confidence, lens.focusBandDiopters
         )
         val toneV = floatArrayOf(tone.curveLo, tone.curveHi, tone.kneeEv, tone.slope)
         val stats = FloatArray(BOKEH_STATS)
