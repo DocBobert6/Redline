@@ -982,11 +982,11 @@ void testCloseMatte() {
     const CloseShot full = closeShot(false, true, 0);
     const CloseShot half = closeShot(false, true, 24);
     const CloseShot halfMask = closeShot(true, true, 24);
-    for (const auto& kv : {std::make_pair("B33.1 person path", &before), std::make_pair("reference (no mask)", &ref),
-                           std::make_pair("matte full-res", &full), std::make_pair("matte half-res", &half),
-                           std::make_pair("matte half-res, mask", &halfMask)})
+    const char* names[5] = {"B33.1 person path", "reference (no mask)", "matte full-res", "matte half-res", "matte half-res, mask"};
+    const CloseShot* shots[5] = {&before, &ref, &full, &half, &halfMask};
+    for (int i = 0; i < 5; ++i)
         std::printf("close object %-22s edge jitter %.2f px, max row jump %.2f px, seam ratio cols %.3f rows %.3f, interior %.4f, %.0f ms\n",
-                    kv.first, kv.second->jitter, kv.second->maxJump, kv.second->seamCol, kv.second->seamRow, kv.second->interior, kv.second->ms);
+                    names[i], shots[i]->jitter, shots[i]->maxJump, shots[i]->seamCol, shots[i]->seamRow, shots[i]->interior, shots[i]->ms);
     for (const CloseShot* s : {&full, &half, &halfMask}) {
         // with the blocky mask (a real person's path) the steps are the mask's own; the matte still bounds the jumps
         if (s != &halfMask) check(s->jitter < 0.6, "matte: the close object's edge follows a straight line (no stair steps)");
