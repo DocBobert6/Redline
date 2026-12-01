@@ -158,4 +158,16 @@ class PreviewPhasesTest {
         assertTrue(g.shouldSend(listOf(1, 1.96f, null), force = false))
         assertNotNull(g)
     }
+
+    /** B33.2: rapid bursts share one re-issue of the repeating request per window. */
+    @Test
+    fun afterBurstGateCoalescesRapidBursts() {
+        val g = AfterBurstGate(2000)
+        assertTrue(g.shouldSend(10_000))
+        assertFalse(g.shouldSend(10_400))
+        assertFalse(g.shouldSend(11_999))
+        assertTrue(g.shouldSend(12_000))
+        g.reset()
+        assertTrue(g.shouldSend(12_100))
+    }
 }

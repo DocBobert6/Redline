@@ -327,6 +327,8 @@ class DofMathTest {
     @Test
     fun viewfinderThreadsFollowThePreviewHeadroom() {
         assertEquals(3, DofMath.viewfinderThreads(null, 3, 3, 4))
+        // B33.2: the viewfinder budget is capped at 3 (one big core left to the camera): never 4
+        assertEquals(3, DofMath.viewfinderThreads(30.0, 3, DofStage.VF_THREADS, DofStage.VF_MAX_THREADS))
         assertEquals(4, DofMath.viewfinderThreads(29.9, 3, 3, 4))
         assertEquals(4, DofMath.viewfinderThreads(30.0, 4, 3, 4))
         assertEquals(4, DofMath.viewfinderThreads(29.6, 4, 3, 4))
@@ -390,5 +392,38 @@ class DofMathTest {
         assertEquals(tol, person.bandDiopters, 1e-12)
         // no AF reading: nothing
         assertEquals(0.0, DofMath.closeRange(closeDepth, null, cw, ch, 0.5, 0.5, null, 0.9, tol).bandDiopters, 0.0)
+    }
+
+    /** B33.2: a small object read as a person (device run 2026-12-01) vs a real close person and a far one. */
+    @Test
+    fun personCheckNeedsAPlausiblePerson() {
+        val w = 144
+        val h = 96
+        fun box(x0: Int, x1: Int, y0: Int, y1: Int, p: Float) = FloatArray(w * h) { i ->
+            val x = i % w
+            val y = i / w
+            if (x in x0 until x1 && y in y0 until y1) p else 0.02f
+        }
+        fun af(m: Double) = DofMath.FocusDistance(m, DofMath.SOURCE_AF, 1.0 / m)
+        // the object: half the frame's long side at 0.19 m, 35 mm: 0.5 x 0.19 x 36 / 35 = 0.098 m, confident mask
+        val obj = box(40, 112, 20, 80, 0.95f)
+        val small = DofMath.personCheck(obj, w, h, af(0.19), 35.0)
+        assertTrue(!small.person)
+        assertTrue(small.reason, small.reason.startsWith("too small for a person"))
+        assertEquals(0.098, small.extentM!!, 0.002)
+        // the same mask at 0.45 m (0.23 m): a face fills it
+        assertTrue(DofMath.personCheck(obj, w, h, af(0.45), 35.0).person)
+        // beyond close range the size is not judged (the AF may be on something else)
+        assertTrue(DofMath.personCheck(obj, w, h, af(1.5), 35.0).person)
+        // an uncalibrated or default focus distance: size not judged
+        assertTrue(DofMath.personCheck(obj, w, h, DofMath.FocusDistance(0.19, DofMath.SOURCE_AF_UNCALIBRATED, 5.0), 35.0).person)
+        // a lukewarm mask (segmenter unsure) is not a person at any distance
+        val unsure = DofMath.personCheck(box(40, 112, 20, 80, 0.6f), w, h, af(1.5), 35.0)
+        assertTrue(!unsure.person)
+        assertTrue(unsure.reason, unsure.reason.startsWith("low person probability"))
+        // nothing (or too little) above 0.5
+        assertEquals(DofMath.PERSON_NONE, DofMath.personCheck(box(0, 3, 0, 3, 0.9f), w, h, af(1.5), 35.0).reason)
+        assertEquals(DofMath.PERSON_NONE, DofMath.personCheck(null, w, h, af(1.5), 35.0).reason)
+        assertEquals(DofMath.PERSON_OK, DofMath.personCheck(obj, w, h, af(1.5), 35.0).reason)
     }
 }

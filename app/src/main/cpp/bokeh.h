@@ -9,6 +9,8 @@
 //   back-to-front composite -> tone curve re-applied.
 // B33.1: optional in-focus band (BokehParams::focusBandD), subject-edge behind sources recoloured from the clean
 // background, full-res edge refinement of a non-person subject's in-focus boundary (see the reference).
+// B33.2 (native only, BokehParams::matte / halfAbove): half-resolution blur for large radii and a soft full-res matte
+// composite over the sharp still (bokeh_test covers it; the reference pipeline is the matte-off path).
 // Memory: levels down-sampled 4x and more are held whole (1/16 of the frame and less); full and half resolution are
 // processed in row bands with their halos, so no full-size float copy of the still exists.
 #pragma once
@@ -70,6 +72,16 @@ struct BokehParams {
     // B33.1: half-width (diopters) of the in-focus band around the focus depth, taken off the defocus (0: none). The app
     // passes the phone's own depth of field at close range only.
     float focusBandD = 0.0f;
+    // B33.2: the soft matte composite (see bokehRender): the blur is composited over the full-res sharp still through a
+    // per-pixel alpha (1 - smoothstep(0.5, 1.5, |radius|)) refined by one grey guided filter on the still's luma over the
+    // whole transition region (no tiles), instead of the B33.1 tiled edge refinement. Off: the reference pipeline.
+    bool matte = false;
+    // B33.2: with the matte, render the blur at half resolution when the predicted background radius (thin lens at the
+    // far anchor, capped) is at least this many output px (0: never). The in-focus pixels come from the full-res still.
+    float halfAbove = 0.0f;
+    // B33.2: with bigCores, leave this many of the big cores (the highest-numbered: the fastest cluster on the baseline
+    // device) to the camera; ignored when fewer than two big cores would remain.
+    int spareBigCores = 0;
 };
 
 struct BokehStats {
@@ -92,6 +104,10 @@ struct BokehStats {
     // edge refinement re-ran
     int excludedCells = 0, edgeTiles = 0;
     double edgeMs = 0, exclMs = 0;  // B33.1: refinement + exclusion fill; the exclusion mask (inside the map stage)
+    // B33.2: the scale the blur was rendered at (1 or 2), half-res down-sample, matte (alpha + guided filter), and the
+    // up-sample + composite (ms); rows the matte's guided filter covered; cores left to the camera.
+    int renderScale = 1, matteRows = 0, spareCores = 0;
+    double downMs = 0, matteMs = 0, upMs = 0;
 };
 
 /** In place on RGBA8 (alpha kept). Empty string = success (applied or gated; see stats), else an error. */

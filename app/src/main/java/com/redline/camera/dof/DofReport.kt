@@ -57,7 +57,12 @@ data class DofShot(
     val previewFpsMin: Double? = null,
     /** B33.1: the in-focus band handed to the bokeh (diopters; 0 beyond close range) and the close-range focus check. */
     val focusBandDiopters: Double? = null,
-    val closeMismatchDiopters: Double? = null
+    val closeMismatchDiopters: Double? = null,
+    /** B33.2: whether the segmenter's region counted as a person ([DofMath.personCheck]: "person", else why not). */
+    val personCheck: String? = null,
+    /** B33.2: the matte composite's render scale (1, or 2 at half resolution) and the big cores left to the camera. */
+    val renderScale: Int? = null,
+    val spareCores: Int? = null
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "base" to base,
@@ -100,7 +105,10 @@ data class DofShot(
         "viewfinder_active" to viewfinderActive,
         "preview_fps_min" to previewFpsMin?.let { Math.round(it * 10.0) / 10.0 },
         "focus_band_d" to focusBandDiopters?.let { r3(it) },
-        "close_mismatch_d" to closeMismatchDiopters?.let { r3(it) }
+        "close_mismatch_d" to closeMismatchDiopters?.let { r3(it) },
+        "person_check" to personCheck,
+        "render_scale" to renderScale,
+        "spare_cores" to spareCores
     )
 }
 

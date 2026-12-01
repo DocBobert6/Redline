@@ -360,7 +360,14 @@ object RedlineNative {
         val farDistanceM: Float = 0f,
         val maxCoc: Float = 0.08f,
         /** B33.1: half-width (diopters) of the in-focus band taken off the defocus (0: none; close range only). */
-        val focusBandDiopters: Float = 0f
+        val focusBandDiopters: Float = 0f,
+        /**
+         * B33.2: composite the blur over the full-res sharp still through a soft alpha matte (one grey guided filter on the
+         * still's luma over the whole transition, no tiles), and render the blur at half resolution when the background's
+         * predicted radius is at least [halfAbovePx] (0: never).
+         */
+        val matte: Boolean = false,
+        val halfAbovePx: Float = 0f
     )
 
     /**
@@ -395,7 +402,7 @@ object RedlineNative {
         val confidence: Float
     )
 
-    private const val BOKEH_STATS = 36
+    private const val BOKEH_STATS = 42
 
     /** bokeh.h kBokehInheritNice. */
     private const val INHERIT_NICE = -1000
@@ -433,7 +440,14 @@ object RedlineNative {
             "tone_reapply" to v[25].toDouble(),
             "gain_map" to v[26].toDouble(),
             "write_back" to v[27].toDouble()
-        )
+        ).also {
+            // B33.2: the matte composite's own stages
+            if (v[37] > 0f || v[38] > 0f) {
+                it["half_downsample"] = v[36].toDouble()
+                it["matte"] = v[37].toDouble()
+                it["upsample_composite"] = v[38].toDouble()
+            }
+        }
         val threads = v[28].toInt()
         val workerNice = v[29].toInt()
 
@@ -443,6 +457,11 @@ object RedlineNative {
         val front = v[32] > 0.5f
         val callerNice = v[33].toInt()
         val regions = v[34].toInt()
+
+        /** B33.2: 1 or 2 (half resolution), and the matte stages (ms; in [stagesMs] too when the matte ran). */
+        val renderScale = v[35].toInt().coerceAtLeast(1)
+        val matteRows = v[39].toInt()
+        val spareCores = v[40].toInt()
     }
 
     /**
@@ -460,12 +479,15 @@ object RedlineNative {
         /** B31.1: the worker pool's nice for this render (null: the calling thread's). */
         nice: Int? = null,
         /** B31.1: pin the workers (and the caller, for the render) to the cores above the little cluster. */
-        bigCores: Boolean = false
+        bigCores: Boolean = false,
+        /** B33.2: with [bigCores], leave this many (0 or 1) of them to the camera (the highest-numbered). */
+        spareBigCores: Int = 0
     ): BokehResult {
         check(load().loaded) { "native library not loaded: ${load().error}" }
         val lensV = floatArrayOf(
             lens.focalMm, lens.aperture, lens.focusDistanceM, lens.focusX, lens.focusY, lens.phoneEquivalentAperture,
-            lens.farDistanceM, lens.maxCoc, depth.confidence, lens.focusBandDiopters
+            lens.farDistanceM, lens.maxCoc, depth.confidence, lens.focusBandDiopters, if (lens.matte) 1f else 0f, lens.halfAbovePx,
+            spareBigCores.toFloat()
         )
         val toneV = floatArrayOf(tone.curveLo, tone.curveHi, tone.kneeEv, tone.slope)
         val stats = FloatArray(BOKEH_STATS)

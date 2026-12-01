@@ -970,7 +970,9 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
 // with the HDR continuation). stats (16 floats): applied, maxRadius, capRadius, rFocus, rBg, scale, phoneFactor, kmax, gathers,
 // onPerson, ca, mapMs, levelsMs, bandsMs, totalMs, peak MB; B31.1 (36 floats): stage ms (guide, guided filter,
 // upsample + masks, tone invert, occluded fill, linearise, fill, gather, composite, tone re-apply, gain map, write
-// back), threads, worker nice, CPU mask (24 bits), big cores available, front, caller nice, regions, 0. nice: the
+// back), threads, worker nice, CPU mask (24 bits), big cores available, front, caller nice, regions, 0; B33.2 (42): render
+// scale, down-sample / matte / up-sample ms, matte rows, big cores spared. lens (13): ..., focus band, matte, halfAbove,
+// spare big cores. nice: the
 // worker pool's nice (-1000: the caller's); bigCores: pin to the cores above the little cluster. Returns null when
 // rendered, "skip: <reason>" when gated (the still untouched), else the error.
 extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_RedlineNative_nativeBokehRender(
@@ -986,7 +988,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     if (gain != nullptr && (gainW < 1 || gainH < 1 || gn.size() < gainW * gainH)) return env->NewStringUTF("gain map mis-sized");
     if (gainOut != nullptr && (gain == nullptr || env->GetArrayLength(gainOut) < gainW * gainH)) return env->NewStringUTF("gain out mis-sized");
     std::vector<float> gOut(gainOut != nullptr ? static_cast<std::size_t>(gainW) * static_cast<std::size_t>(gainH) : 0);
-    if (stats == nullptr || env->GetArrayLength(stats) < 36) return env->NewStringUTF("stats needs 36 floats");
+    if (stats == nullptr || env->GetArrayLength(stats) < 42) return env->NewStringUTF("stats needs 42 floats");
     AndroidBitmapInfo info{};
     if (bitmap == nullptr || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
         info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
@@ -1003,6 +1005,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     p.farM = l[6];
     p.maxCoc = l[7];
     if (ln.size() >= 10) p.focusBandD = l[9];  // B33.1: the in-focus band (diopters), 0 = none
+    if (ln.size() >= 13) {
+        // B33.2: soft matte composite, half resolution from this background radius (px, 0 never), big cores left free
+        p.matte = l[10] > 0.5f;
+        p.halfAbove = l[11];
+        p.spareBigCores = static_cast<int>(l[12]);
+    }
     p.workMax = workMax > 0 ? workMax : p.workMax;
     p.threads = threads;
     p.nice = nice;
@@ -1037,7 +1045,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     AndroidBitmap_unlockPixels(env, bitmap);
     if (!err.empty()) return env->NewStringUTF(err.c_str());
     if (gainOut != nullptr && st.applied) env->SetFloatArrayRegion(gainOut, 0, static_cast<jsize>(gOut.size()), gOut.data());
-    const jfloat v[36] = {st.applied ? 1.0f : 0.0f, st.maxRadius, st.capRadius, st.rFocus, st.rBg, st.scale, st.phoneFactor,
+    const jfloat v[42] = {st.applied ? 1.0f : 0.0f, st.maxRadius, st.capRadius, st.rFocus, st.rBg, st.scale, st.phoneFactor,
                           static_cast<jfloat>(st.kmax), static_cast<jfloat>(st.layers), st.onPerson ? 1.0f : 0.0f, st.ca ? 1.0f : 0.0f,
                           static_cast<jfloat>(st.mapMs), static_cast<jfloat>(st.levelsMs), static_cast<jfloat>(st.bandsMs),
                           static_cast<jfloat>(st.totalMs), static_cast<jfloat>(st.peakBytes / 1e6),
@@ -1048,8 +1056,11 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
                           static_cast<jfloat>(st.toneMs), static_cast<jfloat>(st.gainMs), static_cast<jfloat>(st.storeMs),
                           static_cast<jfloat>(st.threads), static_cast<jfloat>(st.workerNice),
                           static_cast<jfloat>(st.cpuMask & 0xffffffu), st.bigCoresAvailable ? 1.0f : 0.0f, st.front ? 1.0f : 0.0f,
-                          static_cast<jfloat>(st.callerNice), static_cast<jfloat>(st.regions), 0.0f};
-    env->SetFloatArrayRegion(stats, 0, 36, v);
+                          static_cast<jfloat>(st.callerNice), static_cast<jfloat>(st.regions), 0.0f,
+                          // B33.2: render scale, down-sample, matte, up-sample + composite (ms), matte rows, cores spared
+                          static_cast<jfloat>(st.renderScale), static_cast<jfloat>(st.downMs), static_cast<jfloat>(st.matteMs),
+                          static_cast<jfloat>(st.upMs), static_cast<jfloat>(st.matteRows), static_cast<jfloat>(st.spareCores)};
+    env->SetFloatArrayRegion(stats, 0, 42, v);
     if (!st.applied) return env->NewStringUTF(("skip: " + st.reason).c_str());
     return nullptr;
 }

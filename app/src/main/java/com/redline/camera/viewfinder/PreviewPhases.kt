@@ -216,3 +216,26 @@ class RepeatGate {
         last = null
     }
 }
+
+/**
+ * B33.2: the re-issue of the repeating request behind a burst (B23b.1, an attempted fix for a 24 fps resume) at most once
+ * per [windowMs]. The device run of 2026-12-01 counted 10 resubmits in 0.31 s of capture phase (one per burst) with 3
+ * camera-side drops there: each setRepeatingRequest behind a queued burst can make the HAL rebuild its pipeline. A burst
+ * within the window of the last re-issue keeps the running repeating request (the same settings: the gate's key is
+ * unchanged) and counts as skipped.
+ */
+class AfterBurstGate(private val windowMs: Long) {
+    private var lastMs: Long? = null
+
+    /** True when the burst queued at [nowMs] gets the re-issue. */
+    fun shouldSend(nowMs: Long): Boolean {
+        val l = lastMs
+        if (l != null && nowMs - l < windowMs) return false
+        lastMs = nowMs
+        return true
+    }
+
+    fun reset() {
+        lastMs = null
+    }
+}

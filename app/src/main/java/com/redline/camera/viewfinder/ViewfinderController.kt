@@ -432,6 +432,7 @@ class ViewfinderController(
 
     /** B33.1: re-issues the repeating request only when what it sets changed ([repeat]). */
     private val repeatGate = RepeatGate()
+    private val afterBurstGate = AfterBurstGate(AFTER_BURST_RESUBMIT_WINDOW_MS)
 
     /** B33.1: the phase of the latest preview frame ([PreviewPhase.ordinal]; the GL thread tags its display drops). */
     @Volatile var previewPhaseNow: Int = PreviewPhase.IDLE.ordinal
@@ -853,6 +854,7 @@ class ViewfinderController(
             device = null
             session = null
             repeatGate.reset()
+            afterBurstGate.reset()
         }
         closedReason = DropReason.CAMERA_ERROR
         dropWaitingPresses(DropReason.CAMERA_ERROR)
@@ -922,6 +924,7 @@ class ViewfinderController(
         runCatching { session?.close() }
         session = null
         repeatGate.reset()
+        afterBurstGate.reset()
         createSession(camera, target, generation)
     }
 
@@ -1313,7 +1316,14 @@ class ViewfinderController(
                 s.captureBurst(requests, stillCallback, handler)
                 // B23b.1: the preview pauses for the burst (RAW-only frames): those frames are not preview frames.
                 loadMeter.captureStarted(shot.id)
-                if (RESUBMIT_AFTER_BURST) repeat(afterBurst = true)
+                if (RESUBMIT_AFTER_BURST) {
+                    // B33.2: at most one re-issue per window (rapid bursts keep the running repeating request)
+                    if (afterBurstGate.shouldSend(SystemClock.elapsedRealtime())) {
+                        repeat(afterBurst = true)
+                    } else {
+                        phaseMeter.resubmit(previewPhase(), sent = false)
+                    }
+                }
             } else {
                 s.capture(jpegFrame, stillCallback, handler)
             }
@@ -2381,6 +2391,7 @@ class ViewfinderController(
         runCatching { session?.close() }
         session = null
         repeatGate.reset()
+        afterBurstGate.reset()
         viewfinderActive = false
         closedReason = DropReason.LEFT_VIEWFINDER
         closeReaders(DropReason.LEFT_VIEWFINDER)
@@ -2431,6 +2442,9 @@ class ViewfinderController(
 
         /** B23b.1: re-issue the repeating preview request right after each burst is queued (see [repeat]). */
         private const val RESUBMIT_AFTER_BURST = true
+
+        /** B33.2: the shortest time between two re-issues behind a burst ([AfterBurstGate]). */
+        private const val AFTER_BURST_RESUBMIT_WINDOW_MS = 2000L
 
         /**
          * B23b: one worker thread; every task first takes the governor's budget: the thread's nice value, then [apply]

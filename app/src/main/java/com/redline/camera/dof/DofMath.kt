@@ -375,6 +375,72 @@ object DofMath {
         return phoneN * COC_FF_MM / (focalMm * focalMm) * 1000.0
     }
 
+    /** B33.2: a segmenter region whose mean person probability (over its pixels >= 0.5) is under this is not a person. */
+    const val PERSON_MIN_MEAN_PROB = 0.7
+
+    /**
+     * B33.2: at close range (calibrated AF at or under [CLOSE_RANGE_M]) a region whose longest extent at the AF distance
+     * is under this (metres) is not a person: a face alone is ~0.2 m chin to crown, a hand ~0.18 m.
+     */
+    const val PERSON_MIN_EXTENT_M = 0.12
+
+    const val PERSON_OK = "person"
+    const val PERSON_NONE = "no person region"
+
+    /** B33.2: [person] true when a segmenter region counts as a person; [reason] is [PERSON_OK] or why not. */
+    data class PersonCheck(val person: Boolean, val reason: String, val meanProb: Double? = null, val extentM: Double? = null)
+
+    /**
+     * B33.2 (device run 2026-12-01: a small blue object at 0.18 m on a counter came out as "person_centroid", so the
+     * bokeh took the person path, blurred by the segmenter's coarse mask, and the non-person close-range rules never ran):
+     * the selfie segmenter's regions (pixels >= 0.5, at least [MIN_PERSON_COVERAGE] of the frame in all, a region at least
+     * [SNAP_MIN_REGION]) count as a person only when one of them has a mean probability of at least [PERSON_MIN_MEAN_PROB]
+     * and, at close range with a calibrated AF distance, a longest extent of at least [PERSON_MIN_EXTENT_M] at that
+     * distance (the frame's long side spans focus x 36 mm / [focalMm], full-frame equivalent). Otherwise the mask is not
+     * used at all (focus point, snap, close-range rules and the bokeh all take the non-person path).
+     */
+    fun personCheck(mask: FloatArray?, w: Int, h: Int, focus: FocusDistance?, focalMm: Double): PersonCheck {
+        if (mask == null || w <= 0 || h <= 0 || mask.size < w * h) return PersonCheck(false, PERSON_NONE)
+        val regions = personRegions(mask, w, h).filter { it.size >= SNAP_MIN_REGION * w * h }.sortedByDescending { it.size }
+        if (regions.isEmpty() || regions.sumOf { it.size } < MIN_PERSON_COVERAGE * w * h) return PersonCheck(false, PERSON_NONE)
+        val physical = focus != null && focus.source == SOURCE_AF && focus.metres <= CLOSE_RANGE_M && focalMm > 1.0
+        val frameLongM = if (physical) focus!!.metres * FF_WIDTH_MM / focalMm else 0.0
+        var best: PersonCheck? = null
+        for (reg in regions) {
+            var sum = 0.0
+            var x0 = w
+            var x1 = -1
+            var y0 = h
+            var y1 = -1
+            for (i in reg) {
+                sum += mask[i]
+                val x = i % w
+                val y = i / w
+                if (x < x0) x0 = x
+                if (x > x1) x1 = x
+                if (y < y0) y0 = y
+                if (y > y1) y1 = y
+            }
+            val mean = sum / reg.size
+            val extent = if (physical) max(x1 - x0 + 1, y1 - y0 + 1).toDouble() / max(w, h) * frameLongM else null
+            val c = when {
+                mean < PERSON_MIN_MEAN_PROB ->
+                    PersonCheck(false, "low person probability (%.2f < %.2f)".format(mean, PERSON_MIN_MEAN_PROB), mean, extent)
+                extent != null && extent < PERSON_MIN_EXTENT_M ->
+                    PersonCheck(
+                        false,
+                        "too small for a person at %.2f m (%.3f m < %.2f m)".format(focus!!.metres, extent, PERSON_MIN_EXTENT_M),
+                        mean,
+                        extent
+                    )
+                else -> PersonCheck(true, PERSON_OK, mean, extent)
+            }
+            if (c.person) return c
+            if (best == null) best = c
+        }
+        return best ?: PersonCheck(false, PERSON_NONE)
+    }
+
     /** B33.1: AF distance at or below which a still counts as close range (the in-focus band and the checks below). */
     const val CLOSE_RANGE_M = 0.5
 

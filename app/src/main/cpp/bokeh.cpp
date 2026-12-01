@@ -12,6 +12,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -71,6 +72,7 @@ struct Exec {
     int threads = 1;
     int nice = kBokehInheritNice;
     bool bigCores = false;
+    int spare = 0;  // B33.2: big cores left out of the pinned set (0 or 1)
     std::atomic<std::uint64_t> cpus{0};
     std::atomic<int> niceSeen{kBokehInheritNice};
     std::atomic<int> regions{0};
@@ -141,8 +143,31 @@ const cpu_set_t* bigSet() {
     return any ? &s : nullptr;
 }
 
-void pinThread(int tid, bool big) {
-    const cpu_set_t* b = big ? bigSet() : nullptr;
+// B33.2: the big set less its highest-numbered CPU (left to the camera HAL / ISP threads while the viewfinder shows);
+// null when fewer than two would remain.
+const cpu_set_t* bigSetSpare() {
+    static const cpu_set_t* r = [] () -> const cpu_set_t* {
+        const cpu_set_t* b = bigSet();
+        if (b == nullptr) return nullptr;
+        static cpu_set_t s;
+        s = *b;
+        int top = -1, n = 0;
+        for (int c = 0; c < 64; ++c)
+            if (CPU_ISSET(c, &s)) {
+                top = c;
+                ++n;
+            }
+        if (n < 3) return nullptr;
+        CPU_CLR(top, &s);
+        return &s;
+    }();
+    return r;
+}
+
+// mode 0: the allowed set, 1: the big cores, 2: the big cores less one (else the big cores)
+void pinThread(int tid, int mode) {
+    const cpu_set_t* b = mode >= 2 ? bigSetSpare() : nullptr;
+    if (b == nullptr && mode >= 1) b = bigSet();
     sched_setaffinity(tid, sizeof(cpu_set_t), b != nullptr ? b : &allowedSet());
 }
 
@@ -153,7 +178,7 @@ void markCpu(Exec& ex) {
 #else
 int threadId() { return 0; }
 int niceOf(int) { return kBokehInheritNice; }
-void pinThread(int, bool) {}
+void pinThread(int, int) {}
 void markCpu(Exec&) {}
 #endif
 
@@ -192,7 +217,7 @@ public:
             tasks_ = tasks;
             want_ = threads - 1;
             nice_ = nice;
-            big_ = ex.bigCores;
+            big_ = ex.bigCores ? 1 + std::min(std::max(ex.spare, 0), 1) : 0;
             ex_ = &ex;
             done_.store(0, std::memory_order_relaxed);
             claim_.store(static_cast<std::uint64_t>(gen) << 32, std::memory_order_release);
@@ -247,7 +272,7 @@ private:
             Exec* ex = ex_;
             const int tasks = tasks_;
             const int nice = nice_;
-            const int big = big_ ? 1 : 0;
+            const int big = big_;
             lk.unlock();
 #if defined(__linux__)
             if (nice != myNice && nice != kBokehInheritNice) {
@@ -256,7 +281,7 @@ private:
             }
 #endif
             if (big != myBig) {
-                pinThread(tid, big != 0);
+                pinThread(tid, big);
                 myBig = big;
             }
             // fn and ex are only touched while a claimed task holds the region (and so the render) open
@@ -300,7 +325,7 @@ private:
     std::atomic<std::uint64_t> claim_{0};
     std::atomic<int> done_{0};
     int tasks_ = 0, want_ = 0, nice_ = 0;
-    bool big_ = false;
+    int big_ = 0;
     std::uint32_t gen_ = 0;
 };
 
@@ -838,7 +863,13 @@ std::string radiusMapImpl(const Still& im, const BokehDepth& d, const BokehParam
         const double dd = std::max(ds + a * (rw[i] - rf), 0.0);
         double dsd = ds - dd;
         // B33.1: the in-focus band (the phone's own depth of field at close range) comes off the defocus
-        if (p.focusBandD > 0.0f) dsd = std::copysign(std::max(std::fabs(dsd) - static_cast<double>(p.focusBandD), 0.0), dsd);
+        // B33.2: eased in over a second band width (C1: (x - b)^2 / 2b up to 2b, then x - 1.5 b) instead of a hard knee, so
+        // the blur grows gradually with depth from the band's edge
+        if (p.focusBandD > 0.0f) {
+            const double bd = p.focusBandD, x = std::fabs(dsd);
+            const double e = x <= bd ? 0.0 : (x <= 2.0 * bd ? (x - bd) * (x - bd) / (2.0 * bd) : x - 1.5 * bd);
+            dsd = std::copysign(e, dsd);
+        }
         const double b = base * dsd / ds * kp;
         rho[i] = std::min(std::max(b / kFfWidthMm * w / 2.0, -cap), cap);
     }
@@ -1121,10 +1152,16 @@ struct TileBuf {
     double bytes() const { return static_cast<double>(v.size()) * sizeof(float); }
 };
 
+// B33.2: the signed radius map on the working grid (output px of the rendered still), kept for the matte composite.
+struct MapOut {
+    std::vector<float> map;
+    int w = 0, h = 0, fw = 1;
+};
+
 class Renderer {
 public:
-    Renderer(const Still& im, const BokehTone& tone, const BokehParams& p, BokehStats& st, Exec& ex)
-        : im_(im), tone_(tone), curve_(tone), toneLut_(curve_), p_(p), st_(st), ex_(ex) {}
+    Renderer(const Still& im, const BokehTone& tone, const BokehParams& p, BokehStats& st, Exec& ex, MapOut* mo = nullptr)
+        : im_(im), tone_(tone), curve_(tone), toneLut_(curve_), p_(p), st_(st), ex_(ex), mapOut_(mo) {}
 
     std::string run(const BokehDepth& d) {
         const auto t0 = Clock::now();
@@ -1233,9 +1270,15 @@ public:
                 }
             if (fr) anyFront.store(true);
         });
+        if (mapOut_ != nullptr) {
+            mapOut_->map = map_;
+            mapOut_->w = mw_;
+            mapOut_->h = mh_;
+            mapOut_->fw = fw_;
+        }
         std::vector<float>().swap(map_);
         front_ = anyFront.load();
-        if (p_.refine && !st_.onPerson) {
+        if (p_.refine && !st_.onPerson && !p_.matte) {
             refineEdges(qmax, bitsOf);
             front_ = false;
             for (std::uint64_t m : layerMaskF_) front_ = front_ || m != 0;
@@ -2675,6 +2718,7 @@ private:
     const BokehParams& p_;
     BokehStats& st_;
     Exec& ex_;
+    MapOut* mapOut_ = nullptr;
     std::vector<float> map_;
     std::vector<std::int16_t> radQ_;
     std::vector<double> rad_, rad2_;
@@ -2720,7 +2764,7 @@ std::string validate(const Still& im, const BokehTone& t, const BokehDepth& d, c
     return "";
 }
 
-std::string renderImpl(Still& im, const BokehTone& tone, const BokehDepth& d, const BokehParams& p, BokehStats& st) {
+std::string renderImpl(Still& im, const BokehTone& tone, const BokehDepth& d, const BokehParams& p, BokehStats& st, MapOut* mo = nullptr) {
     st = BokehStats();
     const std::string err = validate(im, tone, d, p);
     if (!err.empty()) return err;
@@ -2742,22 +2786,24 @@ std::string renderImpl(Still& im, const BokehTone& tone, const BokehDepth& d, co
     ex.threads = std::min(std::max(p.threads, 1), kMaxThreads);
     ex.nice = p.nice;
     ex.bigCores = p.bigCores;
+    ex.spare = p.spareBigCores > 0 ? 1 : 0;
 #if defined(__linux__)
     // the calling thread joins every region: pin it with the workers for the render, then restore its mask
     cpu_set_t prev;
     CPU_ZERO(&prev);
     const int tid = threadId();
     const bool pinned = p.bigCores && bigSet() != nullptr && sched_getaffinity(tid, sizeof(prev), &prev) == 0;
-    if (pinned) pinThread(tid, true);
+    if (pinned) pinThread(tid, p.spareBigCores > 0 ? 2 : 1);
 #endif
     std::string res;
     {
-        Renderer r(im, tone, p, st, ex);
+        Renderer r(im, tone, p, st, ex, mo);
         res = r.run(d);
     }
 #if defined(__linux__)
     if (pinned) sched_setaffinity(tid, sizeof(prev), &prev);
     st.bigCoresAvailable = bigSet() != nullptr;
+    st.spareCores = p.bigCores && p.spareBigCores > 0 && bigSetSpare() != nullptr ? 1 : 0;
 #endif
     st.threads = ex.threads;
     st.cpuMask = ex.cpus.load();
@@ -2765,6 +2811,322 @@ std::string renderImpl(Still& im, const BokehTone& tone, const BokehDepth& d, co
     st.callerNice = niceOf(threadId());
     st.regions = ex.regions.load();
     return res;
+}
+
+// ------------------------------------------------------------------------------------------------ B33.2 matte
+
+constexpr double kMatteLo = 0.5, kMatteHi = 1.5;  // alpha 1 below 0.5 px of blur, 0 from 1.5 px (output px)
+constexpr double kMatteEps = 2e-3;                // grey guided filter regulariser (encoded luma 0..1)
+constexpr int kMatteRMin = 4, kMatteRMax = 12;
+
+// The background's predicted blur radius (output px of a still [w] wide): the thin-lens disc at the far anchor (infinity
+// when unset), less the in-focus band, times the phone factor, capped. What the half-resolution decision looks at.
+double predictedBgRadius(const BokehParams& p, int w) {
+    const double f = p.focalMm;
+    const double base = f * f / (p.aperture * (p.focusM * 1000.0 - f));
+    const double ds = 1.0 / p.focusM;
+    const double dfar = (p.farM <= 0.0f || p.farM <= p.focusM) ? 0.0 : 1.0 / p.farM;
+    const double x = std::max(ds - dfar - 1.5 * static_cast<double>(std::max(p.focusBandD, 0.0f)), 0.0);
+    const double b = base * x / ds * bokehPhoneFactor(p.aperture, p.phoneN);
+    return std::min(b / kFfWidthMm * w / 2.0, p.maxCoc * w / 2.0);
+}
+
+// Separable box mean (radius r, clamped windows) of nc interleaved channels over rows [0, h) x cols [0, w).
+void boxMean(std::vector<float>& v, int w, int h, int nc, int r, Exec& ex) {
+    std::vector<float> t(v.size());
+    parallelRows(h, ex, [&](int a, int b) {
+        std::vector<double> acc(static_cast<std::size_t>(nc));
+        for (int y = a; y < b; ++y) {
+            const float* s = v.data() + static_cast<std::size_t>(y) * w * nc;
+            float* o = t.data() + static_cast<std::size_t>(y) * w * nc;
+            std::fill(acc.begin(), acc.end(), 0.0);
+            int lo = 0, hi = -1;  // window [lo, hi]
+            for (int x = 0; x < w; ++x) {
+                const int nlo = std::max(x - r, 0), nhi = std::min(x + r, w - 1);
+                while (hi < nhi) {
+                    ++hi;
+                    for (int c = 0; c < nc; ++c) acc[c] += s[static_cast<std::size_t>(hi) * nc + c];
+                }
+                while (lo < nlo) {
+                    for (int c = 0; c < nc; ++c) acc[c] -= s[static_cast<std::size_t>(lo) * nc + c];
+                    ++lo;
+                }
+                const double inv = 1.0 / (hi - lo + 1);
+                for (int c = 0; c < nc; ++c) o[static_cast<std::size_t>(x) * nc + c] = static_cast<float>(acc[c] * inv);
+            }
+        }
+    });
+    parallelRows(w, ex, [&](int a, int b) {
+        std::vector<double> acc(static_cast<std::size_t>(nc) * (b - a));
+        int lo = 0, hi = -1;
+        for (int y = 0; y < h; ++y) {
+            const int nlo = std::max(y - r, 0), nhi = std::min(y + r, h - 1);
+            while (hi < nhi) {
+                ++hi;
+                const float* s = t.data() + (static_cast<std::size_t>(hi) * w + a) * nc;
+                for (std::size_t i = 0; i < acc.size(); ++i) acc[i] += s[i];
+            }
+            while (lo < nlo) {
+                const float* s = t.data() + (static_cast<std::size_t>(lo) * w + a) * nc;
+                for (std::size_t i = 0; i < acc.size(); ++i) acc[i] -= s[i];
+                ++lo;
+            }
+            const double inv = 1.0 / (hi - lo + 1);
+            float* o = v.data() + (static_cast<std::size_t>(y) * w + a) * nc;
+            for (std::size_t i = 0; i < acc.size(); ++i) o[i] = static_cast<float>(acc[i] * inv);
+        }
+    });
+}
+
+// B33.2: the blur (at full or half resolution) composited over the sharp still through a soft full-res alpha matte.
+// alpha0 = 1 - smoothstep(0.5, 1.5, |radius|) from the working grid's radius map (bilinear, output px); one grey guided
+// filter (He et al.) on the sharp still's encoded luma moves the alpha transition onto the image edge. It runs over the
+// whole bounding box of the transition (no tiles, so no seams); outside it alpha is exactly 0 or 1. The radius itself
+// (and so the blur) still follows the depth continuously; the matte only decides how much of the sharp pixel shows.
+std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, const BokehParams& p, BokehStats& st) {
+    const auto t0 = Clock::now();
+    const int w = im.w, h = im.h;
+    const int q = (p.halfAbove > 0.0f && w >= 64 && h >= 64 && predictedBgRadius(p, w) >= p.halfAbove) ? 2 : 1;
+    MapOut mo;
+    std::string err;
+    BokehParams p2 = p;
+    p2.matte = true;
+    std::vector<float> half;
+    std::vector<std::uint8_t> sharp;  // full-res mode: the sharp still (RGBA8 rows or float RGB as bytes)
+    const int w2 = (w + q - 1) / q, h2 = (h + q - 1) / q;
+    double downMs = 0;
+    Exec ex;
+    ex.threads = std::min(std::max(p.threads, 1), kMaxThreads);
+    ex.nice = p.nice;
+    ex.bigCores = p.bigCores;
+    ex.spare = p.spareBigCores > 0 ? 1 : 0;
+    // the half still (box 2x2 of the encoded values)
+    if (q == 2) {
+        half.assign(static_cast<std::size_t>(w2) * h2 * 3, 0.0f);
+        const auto td = Clock::now();
+        parallelRows(h2, ex, [&](int a, int b) {
+            for (int yy = a; yy < b; ++yy) {
+                for (int x2 = 0; x2 < w2; ++x2) {
+                    float acc[3] = {0, 0, 0};
+                    int n = 0;
+                    for (int y = yy * 2; y < std::min(yy * 2 + 2, h); ++y)
+                        for (int x = x2 * 2; x < std::min(x2 * 2 + 2, w); ++x) {
+                            for (int c = 0; c < 3; ++c) acc[c] += im.enc(x, y, c);
+                            ++n;
+                        }
+                    float* o = half.data() + (static_cast<std::size_t>(yy) * w2 + x2) * 3;
+                    for (int c = 0; c < 3; ++c) o[c] = acc[c] / n;
+                }
+            }
+        });
+        downMs = msSince(td);
+    }
+    Still hs;
+    if (q == 2) {
+        hs.rgb = half.data();
+        hs.stride = static_cast<std::size_t>(w2) * 3;
+        hs.w = w2;
+        hs.h = h2;
+        err = renderImpl(hs, tone, d, p2, st, &mo);
+    } else {
+        // keep the sharp pixels (the render works in place)
+        const std::size_t rowBytes = im.rgba != nullptr ? static_cast<std::size_t>(w) * 4 : static_cast<std::size_t>(w) * 3 * sizeof(float);
+        sharp.resize(rowBytes * h);
+        for (int y = 0; y < h; ++y) {
+            const std::uint8_t* src = im.rgba != nullptr ? im.rgba + static_cast<std::size_t>(y) * im.stride
+                                                         : reinterpret_cast<const std::uint8_t*>(im.rgb + static_cast<std::size_t>(y) * im.stride);
+            std::memcpy(sharp.data() + rowBytes * y, src, rowBytes);
+        }
+        err = renderImpl(im, tone, d, p2, st, &mo);
+    }
+    st.renderScale = q;
+    st.downMs = downMs;
+    if (!err.empty() || !st.applied || mo.map.empty()) return err;
+    // the sharp encoded value (full res): the untouched buffer at half resolution, else the copy
+    const auto sharpAt = [&](int x, int y, int c) -> float {
+        if (q == 2) return im.enc(x, y, c);
+        if (im.rgba != nullptr) return sharp[(static_cast<std::size_t>(y) * w + x) * 4 + c] * (1.0f / 255.0f);
+        float f;
+        std::memcpy(&f, sharp.data() + ((static_cast<std::size_t>(y) * w + x) * 3 + c) * sizeof(float), sizeof(float));
+        return f;
+    };
+    // ---- the matte
+    const auto tm = Clock::now();
+    std::vector<float> alpha(static_cast<std::size_t>(w) * h);
+    const double sx = static_cast<double>(mo.w) / (static_cast<double>(w) / q), sy = static_cast<double>(mo.h) / (static_cast<double>(h) / q);
+    // bilinear taps per column (x0, x1, weight of x1) on the working grid, and |radius| -> alpha by table (1/64 px)
+    std::vector<int> cx0(static_cast<std::size_t>(w)), cx1(static_cast<std::size_t>(w));
+    std::vector<float> cfx(static_cast<std::size_t>(w));
+    for (int x = 0; x < w; ++x) {
+        const double u = std::min(std::max((x + 0.5) / q * sx - 0.5, 0.0), mo.w - 1.0);
+        cx0[static_cast<std::size_t>(x)] = std::min(static_cast<int>(u), mo.w - 1);
+        cx1[static_cast<std::size_t>(x)] = std::min(cx0[static_cast<std::size_t>(x)] + 1, mo.w - 1);
+        cfx[static_cast<std::size_t>(x)] = static_cast<float>(u - cx0[static_cast<std::size_t>(x)]);
+    }
+    constexpr int kAlphaSteps = 64;
+    const int aMax = static_cast<int>(kMatteHi * kAlphaSteps) + 1;
+    std::vector<float> aLut(static_cast<std::size_t>(aMax) + 1);
+    for (int i = 0; i <= aMax; ++i) aLut[static_cast<std::size_t>(i)] = static_cast<float>(1.0 - smoothstep(kMatteLo, kMatteHi, static_cast<double>(i) / kAlphaSteps));
+    std::vector<int> rowLo(static_cast<std::size_t>(h), w), rowHi(static_cast<std::size_t>(h), -1);
+    parallelRows(h, ex, [&](int a, int b) {
+        std::vector<float> line(static_cast<std::size_t>(mo.w));
+        for (int y = a; y < b; ++y) {
+            const double v = std::min(std::max((y + 0.5) / q * sy - 0.5, 0.0), mo.h - 1.0);
+            const int y0 = std::min(static_cast<int>(v), mo.h - 1), y1 = std::min(y0 + 1, mo.h - 1);
+            const float fy = static_cast<float>(v - y0);
+            const float* r0 = mo.map.data() + static_cast<std::size_t>(y0) * mo.w;
+            const float* r1 = mo.map.data() + static_cast<std::size_t>(y1) * mo.w;
+            for (int i = 0; i < mo.w; ++i) line[static_cast<std::size_t>(i)] = (r0[i] + (r1[i] - r0[i]) * fy) * q;
+            for (int x = 0; x < w; ++x) {
+                const float l0 = line[static_cast<std::size_t>(cx0[static_cast<std::size_t>(x)])], l1 = line[static_cast<std::size_t>(cx1[static_cast<std::size_t>(x)])];
+                const float r = std::fabs(l0 + (l1 - l0) * cfx[static_cast<std::size_t>(x)]);
+                const int ri = static_cast<int>(r * kAlphaSteps + 0.5f);
+                const float al = ri >= aMax ? 0.0f : aLut[static_cast<std::size_t>(ri)];
+                alpha[static_cast<std::size_t>(y) * w + x] = al;
+                if (al > 0.0f && al < 1.0f) {
+                    rowLo[static_cast<std::size_t>(y)] = std::min(rowLo[static_cast<std::size_t>(y)], x);
+                    rowHi[static_cast<std::size_t>(y)] = x;
+                }
+            }
+        }
+    });
+    struct PendingBand {
+        int ya, yb, bx0, bw;
+        std::vector<float> v;
+    };
+    std::vector<PendingBand> pending;
+    // the guided filter in row bands of kMatteBand rows, each over the columns of the transitions within reach, with a
+    // 4-radius margin of rows and columns: every output pixel's two box windows lie inside its band's buffer, so the
+    // result equals one pass over the whole frame (no seams); a pixel farther than 2 radii from any transition keeps its
+    // exact 0 / 1 either way (a constant alpha in the window gives a = 0, b = alpha). Bands without a transition are
+    // skipped.
+    const int rr = std::min(std::max(2 * q * mo.fw, kMatteRMin), kMatteRMax);
+    const int mg = 4 * rr;
+    constexpr int kMatteBand = 128;
+    std::vector<float> m4, ab, out;
+    int rowsDone = 0;
+    for (int ya = 0; ya < h; ya += kMatteBand) {
+        const int yb = std::min(ya + kMatteBand, h);
+        int lo = w, hi = -1;
+        for (int y = std::max(ya - 2 * rr, 0); y < std::min(yb + 2 * rr, h); ++y)
+            if (rowHi[static_cast<std::size_t>(y)] >= 0) {
+                lo = std::min(lo, rowLo[static_cast<std::size_t>(y)]);
+                hi = std::max(hi, rowHi[static_cast<std::size_t>(y)]);
+            }
+        if (hi < 0) continue;
+        const int bx0 = std::max(lo - mg, 0), bx1 = std::min(hi + mg, w - 1);
+        const int by0 = std::max(ya - mg, 0), by1 = std::min(yb - 1 + mg, h - 1);
+        const int bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+        rowsDone += yb - ya;
+        m4.resize(static_cast<std::size_t>(bw) * bh * 4);
+        ab.resize(static_cast<std::size_t>(bw) * bh * 2);
+        parallelRows(bh, ex, [&](int a, int b) {
+            for (int y = a; y < b; ++y)
+                for (int x = 0; x < bw; ++x) {
+                    const std::size_t g = static_cast<std::size_t>(y + by0) * w + (x + bx0);
+                    const float I = kLuma[0] * sharpAt(x + bx0, y + by0, 0) + kLuma[1] * sharpAt(x + bx0, y + by0, 1) + kLuma[2] * sharpAt(x + bx0, y + by0, 2);
+                    const float pv = alpha[g];
+                    float* o = m4.data() + (static_cast<std::size_t>(y) * bw + x) * 4;
+                    o[0] = I;
+                    o[1] = pv;
+                    o[2] = I * I;
+                    o[3] = I * pv;
+                }
+        });
+        boxMean(m4, bw, bh, 4, rr, ex);
+        parallelRows(bh, ex, [&](int a, int b) {
+            for (int i = a * bw; i < b * bw; ++i) {
+                const float* o = m4.data() + static_cast<std::size_t>(i) * 4;
+                const double var = o[2] - static_cast<double>(o[0]) * o[0], cov = o[3] - static_cast<double>(o[0]) * o[1];
+                const double ak = cov / (var + kMatteEps);
+                ab[static_cast<std::size_t>(i) * 2] = static_cast<float>(ak);
+                ab[static_cast<std::size_t>(i) * 2 + 1] = static_cast<float>(o[1] - ak * o[0]);
+            }
+        });
+        boxMean(ab, bw, bh, 2, rr, ex);
+        // written for this band's own rows only (the next band reads the original alpha in its margin: hold them)
+        out.resize(static_cast<std::size_t>(bw) * (yb - ya));
+        parallelRows(yb - ya, ex, [&](int a, int b) {
+            for (int yy = a; yy < b; ++yy) {
+                const int y = ya + yy;
+                for (int x = 0; x < bw; ++x) {
+                    const std::size_t g = static_cast<std::size_t>(y) * w + (x + bx0);
+                    const float* o = ab.data() + (static_cast<std::size_t>(y - by0) * bw + x) * 2;
+                    const float a0 = alpha[g];
+                    const float I = kLuma[0] * sharpAt(x + bx0, y, 0) + kLuma[1] * sharpAt(x + bx0, y, 1) + kLuma[2] * sharpAt(x + bx0, y, 2);
+                    float v = std::min(std::max(o[0] * I + o[1], 0.0f), 1.0f);
+                    if (a0 >= 1.0f && v > 0.999f) v = 1.0f;
+                    if (a0 <= 0.0f && v < 0.001f) v = 0.0f;
+                    out[static_cast<std::size_t>(yy) * bw + x] = v;
+                }
+            }
+        });
+        pending.push_back({ya, yb, bx0, bw, out});
+    }
+    for (const auto& pb : pending)
+        for (int y = pb.ya; y < pb.yb; ++y)
+            std::memcpy(alpha.data() + static_cast<std::size_t>(y) * w + pb.bx0, pb.v.data() + static_cast<std::size_t>(y - pb.ya) * pb.bw, sizeof(float) * pb.bw);
+    st.matteRows = rowsDone;
+    st.matteMs = msSince(tm);
+    // ---- composite: out = alpha sharp + (1 - alpha) blur
+    const auto tc = Clock::now();
+    std::vector<int> hx0(static_cast<std::size_t>(w)), hx1(static_cast<std::size_t>(w));
+    std::vector<float> hfx(static_cast<std::size_t>(w));
+    if (q == 2)
+        for (int x = 0; x < w; ++x) {
+            const double u = std::min(std::max((x + 0.5) / 2.0 - 0.5, 0.0), w2 - 1.0);
+            hx0[static_cast<std::size_t>(x)] = std::min(static_cast<int>(u), w2 - 1);
+            hx1[static_cast<std::size_t>(x)] = std::min(hx0[static_cast<std::size_t>(x)] + 1, w2 - 1);
+            hfx[static_cast<std::size_t>(x)] = static_cast<float>(u - hx0[static_cast<std::size_t>(x)]);
+        }
+    parallelRows(h, ex, [&](int a, int b) {
+        for (int y = a; y < b; ++y) {
+            const float* h0 = nullptr;
+            const float* h1 = nullptr;
+            float fy = 0;
+            if (q == 2) {
+                const double v = std::min(std::max((y + 0.5) / 2.0 - 0.5, 0.0), h2 - 1.0);
+                const int y0 = std::min(static_cast<int>(v), h2 - 1), y1 = std::min(y0 + 1, h2 - 1);
+                fy = static_cast<float>(v - y0);
+                h0 = half.data() + static_cast<std::size_t>(y0) * w2 * 3;
+                h1 = half.data() + static_cast<std::size_t>(y1) * w2 * 3;
+            }
+            for (int x = 0; x < w; ++x) {
+                const float al = alpha[static_cast<std::size_t>(y) * w + x];
+                if (q == 1 && al <= 0.0f) continue;  // the render's own pixel
+                if (q == 2 && al >= 1.0f) continue;  // the sharp pixel (the full-res buffer was not touched)
+                float bl[3], sh[3];
+                if (q == 2) {
+                    const std::size_t i0 = static_cast<std::size_t>(hx0[static_cast<std::size_t>(x)]) * 3, i1 = static_cast<std::size_t>(hx1[static_cast<std::size_t>(x)]) * 3;
+                    const float fx = hfx[static_cast<std::size_t>(x)];
+                    for (int c = 0; c < 3; ++c) {
+                        const float t0 = h0[i0 + c] + (h0[i1 + c] - h0[i0 + c]) * fx, t1 = h1[i0 + c] + (h1[i1 + c] - h1[i0 + c]) * fx;
+                        bl[c] = t0 + (t1 - t0) * fy;
+                        sh[c] = al > 0.0f ? im.enc(x, y, c) : 0.0f;
+                    }
+                } else {
+                    for (int c = 0; c < 3; ++c) {
+                        bl[c] = im.enc(x, y, c);
+                        sh[c] = sharpAt(x, y, c);
+                    }
+                }
+                for (int c = 0; c < 3; ++c) {
+                    const float o = al * sh[c] + (1.0f - al) * bl[c];
+                    if (im.rgba != nullptr) {
+                        im.rgba[static_cast<std::size_t>(y) * im.stride + static_cast<std::size_t>(x) * 4 + c] =
+                            static_cast<std::uint8_t>(std::min(std::max(o, 0.0f), 1.0f) * 255.0f + 0.5f);
+                    } else {
+                        im.rgb[static_cast<std::size_t>(y) * im.stride + static_cast<std::size_t>(x) * 3 + c] = o;
+                    }
+                }
+            }
+        }
+    });
+    st.upMs = msSince(tc);
+    st.maxRadius *= static_cast<float>(q);
+    st.capRadius *= static_cast<float>(q);
+    st.totalMs = msSince(t0);
+    return "";
 }
 
 }  // namespace
@@ -2834,7 +3196,7 @@ std::string bokehRender(std::uint8_t* rgba, int width, int height, std::size_t s
     im.stride = strideBytes;
     im.w = width;
     im.h = height;
-    return renderImpl(im, tone, depth, p, stats);
+    return p.matte ? renderMatte(im, tone, depth, p, stats) : renderImpl(im, tone, depth, p, stats);
 }
 
 std::string bokehRenderFloat(float* rgb, int width, int height, std::size_t strideFloats, const BokehTone& tone, const BokehDepth& depth,
@@ -2845,7 +3207,7 @@ std::string bokehRenderFloat(float* rgb, int width, int height, std::size_t stri
     im.stride = strideFloats;
     im.w = width;
     im.h = height;
-    return renderImpl(im, tone, depth, p, stats);
+    return p.matte ? renderMatte(im, tone, depth, p, stats) : renderImpl(im, tone, depth, p, stats);
 }
 
 }  // namespace redline

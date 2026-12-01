@@ -831,6 +831,182 @@ void testNoHalo() {
 // B33: the host benchmark (`bokeh_test bench [reps]`): 4000 x 2667 RGBA with the quarter-res HDR gain map in and out
 // (as on the phone), 3 and 4 threads (BENCH_THREADS overrides, e.g. "1,3,4"), per-stage ms, the fastest of [reps].
 // Run it on an aarch64 build (glibc) for the closest host proxy of the phone's cores.
+// B33.2 (device run: a small object at 0.18 m read as a person; a hard cut-out with stair steps along its edge, block
+// artifacts and a streak in the blurred counter): a tilted rounded object close up over a smoothly textured, receding
+// background, with noisy coarse depth and a blocky 144 x 256-style mask. Measures the object's edge (per-row position of
+// the half-way crossing: jitter about a straight line, row-to-row jumps) and the seam energy at the 32 px tile and 64 px
+// band boundaries in the blurred background, for the reference pipeline (with the mask: the B33.1 device path) and the
+// matte composite at full and half resolution.
+struct CloseShot {
+    double jitter = 0, maxJump = 0, seamCol = 0, seamRow = 0, interior = 0, ms = 0;
+    std::vector<float> out;
+};
+
+CloseShot closeShot(bool withMask, bool matte, float halfAbove) {
+    const float lo = -14, hi = 1;
+    static const std::vector<float> tt = toneTable(512, lo, hi);
+    const redline::BokehTone t = tone(tt, lo, hi);
+    const int w = 1500, h = 1000, dw = 210, dh = 140, mw = 128, mh = 72;
+    const double th = 0.08, cx = 0.45 * w, cy = 0.5 * h, hu = 0.17 * w, hv = 0.3 * h, rc = 30;
+    const auto inside = [&](double x, double y) {
+        const double u = (x - cx) * std::cos(th) + (y - cy) * std::sin(th), v = -(x - cx) * std::sin(th) + (y - cy) * std::cos(th);
+        const double du = std::max(std::fabs(u) - hu + rc, 0.0), dv = std::max(std::fabs(v) - hv + rc, 0.0);
+        return std::hypot(du, dv) < rc;
+    };
+    std::vector<float> img(static_cast<std::size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float* o = &img[(static_cast<std::size_t>(y) * w + x) * 3];
+            if (inside(x + 0.5, y + 0.5)) {
+                o[0] = 0.12f, o[1] = 0.15f, o[2] = 0.32f;
+            } else {
+                const float v = static_cast<float>(0.7 + 0.08 * std::sin(x * 0.043 + y * 0.011) * std::cos(y * 0.037 - x * 0.007));
+                o[0] = o[1] = o[2] = v;
+            }
+        }
+    // depth: the background recedes to the left (inverse depth 0.25 .. 0.75), the object at 0.85; coarse, with noise
+    std::vector<float> depth(static_cast<std::size_t>(dw) * dh), mask(static_cast<std::size_t>(dw) * dh);
+    std::uint32_t seed = 12345u;
+    const auto rnd = [&]() {
+        seed = seed * 1664525u + 1013904223u;
+        return (seed >> 8) * (1.0 / 16777216.0) - 0.5;
+    };
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x) {
+            const double X = (x + 0.5) * w / dw, Y = (y + 0.5) * h / dh;
+            const double bg = 0.25 + 0.5 * X / w;
+            depth[static_cast<std::size_t>(y) * dw + x] = static_cast<float>((inside(X, Y) ? 0.85 : bg) + 0.04 * rnd());
+            // the segmenter's grid (mw x mh), nearest
+            const double MX = (std::floor(X / w * mw) + 0.5) * w / mw, MY = (std::floor(Y / h * mh) + 0.5) * h / mh;
+            mask[static_cast<std::size_t>(y) * dw + x] = inside(MX, MY) ? 0.8f : 0.02f;
+        }
+    redline::BokehDepth d;
+    d.depth = depth.data();
+    d.mask = withMask ? mask.data() : nullptr;
+    d.width = dw;
+    d.height = dh;
+    d.confidence = 1.0f;
+    redline::BokehParams p;
+    p.focalMm = 35;
+    p.aperture = 2.8f;
+    p.focusM = 0.19f;
+    p.focusX = 0.45f;
+    p.focusY = 0.5f;
+    p.phoneN = 13.1f;
+    p.focusBandD = 0.322f;
+    p.workMax = 512;  // the phone's still is ~3x its 1024 working grid; this still is ~3x 512
+    p.threads = 2;
+    p.matte = matte;
+    p.halfAbove = halfAbove;
+    CloseShot r;
+    r.out = img;
+    redline::BokehStats st;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string err = redline::bokehRenderFloat(r.out.data(), w, h, static_cast<std::size_t>(w) * 3, t, d, p, st);
+    r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(err.empty() && st.applied, "close shot renders: " + err + st.reason);
+    check(!matte || halfAbove <= 0 || st.renderScale == 2, "large radius renders at half resolution");
+    // the object's right edge, rows in the middle: the first x (from inside) where the blue channel is half-way to the
+    // local background
+    std::vector<double> xs;
+    for (int y = static_cast<int>(0.3 * h); y < static_cast<int>(0.7 * h); ++y) {
+        const double ui = cx + hu * std::cos(th) - (y - cy) * std::tan(th);  // approximately the true edge
+        const int x0 = static_cast<int>(ui) - 60, x1 = static_cast<int>(ui) + 60;
+        const float* row = &r.out[static_cast<std::size_t>(y) * w * 3];
+        const double obj = 0.32, bgv = row[static_cast<std::size_t>(x1) * 3 + 2];
+        double xb = x1;
+        for (int x = x0; x < x1; ++x)
+            if (std::fabs(row[static_cast<std::size_t>(x) * 3 + 2] - obj) > 0.5 * std::fabs(bgv - obj)) {
+                const double a = std::fabs(row[static_cast<std::size_t>(x - 1) * 3 + 2] - obj), b = std::fabs(row[static_cast<std::size_t>(x) * 3 + 2] - obj);
+                const double tgt = 0.5 * std::fabs(bgv - obj);
+                xb = x - 1 + (tgt - a) / std::max(b - a, 1e-9);
+                break;
+            }
+        xs.push_back(xb);
+    }
+    // jitter about the least-squares line, and the largest row-to-row jump
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    const double n = static_cast<double>(xs.size());
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+        sx += i;
+        sy += xs[i];
+        sxx += static_cast<double>(i) * i;
+        sxy += i * xs[i];
+    }
+    const double sl = (n * sxy - sx * sy) / (n * sxx - sx * sx), ic = (sy - sl * sx) / n;
+    double ss = 0;
+    for (std::size_t i = 0; i < xs.size(); ++i) {
+        ss += (xs[i] - ic - sl * i) * (xs[i] - ic - sl * i);
+        if (i > 0) r.maxJump = std::max(r.maxJump, std::fabs(xs[i] - xs[i - 1]));
+    }
+    r.jitter = std::sqrt(ss / n);
+    // seams: mean |d/dx| on the columns across a 32 px tile boundary vs the rest, and |d/dy| across 32 / 64 px rows, in the
+    // blurred background right of the object (luma)
+    double on = 0, off = 0, onR = 0, offR = 0;
+    int nOn = 0, nOff = 0, nOnR = 0, nOffR = 0;
+    const auto lum = [&](int x, int y) { return static_cast<double>(r.out[(static_cast<std::size_t>(y) * w + x) * 3 + 1]); };
+    for (int y = 40; y < h - 40; ++y)
+        for (int x = static_cast<int>(cx + hu + 120); x < w - 40; ++x) {
+            const double gx = std::fabs(lum(x + 1, y) - lum(x, y)), gy = std::fabs(lum(x, y + 1) - lum(x, y));
+            if ((x + 1) % 32 == 0) {
+                on += gx;
+                ++nOn;
+            } else {
+                off += gx;
+                ++nOff;
+            }
+            if ((y + 1) % 32 == 0) {
+                onR += gy;
+                ++nOnR;
+            } else {
+                offR += gy;
+                ++nOffR;
+            }
+        }
+    r.seamCol = (on / nOn) / std::max(off / nOff, 1e-12);
+    r.seamRow = (onR / nOnR) / std::max(offR / nOffR, 1e-12);
+    // the object's interior (20 px in) against the sharp still
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (inside(x + 0.5, y + 0.5) && inside(x - 19.5, y + 0.5) && inside(x + 20.5, y + 0.5) && inside(x + 0.5, y - 19.5) &&
+                inside(x + 0.5, y + 20.5))
+                for (int c = 0; c < 3; ++c)
+                    r.interior = std::max(r.interior, static_cast<double>(std::fabs(r.out[(static_cast<std::size_t>(y) * w + x) * 3 + c] -
+                                                                                     img[(static_cast<std::size_t>(y) * w + x) * 3 + c])));
+    return r;
+}
+
+void testCloseMatte() {
+    const CloseShot before = closeShot(true, false, 0);
+    const CloseShot ref = closeShot(false, false, 0);
+    const CloseShot full = closeShot(false, true, 0);
+    const CloseShot half = closeShot(false, true, 24);
+    const CloseShot halfMask = closeShot(true, true, 24);
+    const char* names[5] = {"B33.1 person path", "reference (no mask)", "matte full-res", "matte half-res", "matte half-res, mask"};
+    const CloseShot* shots[5] = {&before, &ref, &full, &half, &halfMask};
+    for (int i = 0; i < 5; ++i)
+        std::printf("close object %-22s edge jitter %.2f px, max row jump %.2f px, seam ratio cols %.3f rows %.3f, interior %.4f, %.0f ms\n",
+                    names[i], shots[i]->jitter, shots[i]->maxJump, shots[i]->seamCol, shots[i]->seamRow, shots[i]->interior, shots[i]->ms);
+    for (const CloseShot* s : {&full, &half, &halfMask}) {
+        // with the blocky mask (a real person's path) the steps are the mask's own; the matte still bounds the jumps
+        if (s != &halfMask) check(s->jitter < 0.6, "matte: the close object's edge follows a straight line (no stair steps)");
+        check(s->maxJump < 2.0, "matte: no row-to-row jump along the close object's edge");
+        check(s->seamCol < 1.15 && s->seamRow < 1.15, "matte: no tile / band seams in the blurred background");
+        check(s->interior < 0.01, "matte: the object's interior stays sharp");
+    }
+    // half resolution vs full: the blurred background agrees
+    double diff = 0;
+    int cnt = 0;
+    const int w = 1500, h = 1000;
+    for (int y = 40; y < h - 40; y += 2)
+        for (int x = 1150; x < w - 40; x += 2) {
+            diff += std::fabs(half.out[(static_cast<std::size_t>(y) * w + x) * 3 + 1] - full.out[(static_cast<std::size_t>(y) * w + x) * 3 + 1]);
+            ++cnt;
+        }
+    std::printf("close object half vs full res, blurred background: mean |diff| %.4f\n", diff / cnt);
+    check(diff / cnt < 0.01, "half-resolution blur matches the full-resolution blur in the background");
+}
+
 void bench(int reps) {
     const int w = 4000, h = 2667;
     const float lo = -14, hi = 1;
@@ -925,6 +1101,7 @@ int main(int argc, char** argv) {
     testSeamChroma();
     testForegroundSpread();
     testNoHalo();
+    testCloseMatte();
     if (!quick) {
         timing(4000, 2667);
         timing(3000, 2000);
