@@ -151,7 +151,10 @@ class DepthService(context: Context, private val cpuOnly: Boolean = false) {
         val finishMs: Long,
         /** Prep to maps back (what the save path waited). */
         val waitMs: Long,
-        val delegate: String?
+        val delegate: String?,
+        /** B33.3: the mask-free terms of the analysis (depth range, depth edges agreeing with the image), for objects. */
+        val rangeScore: Float = 0f,
+        val edgeScore: Float = 0.5f
     )
 
     /** B31: [maps], or why there are none ([skip], a reason for the DOF report). */
@@ -429,7 +432,9 @@ class DepthService(context: Context, private val cpuOnly: Boolean = false) {
         }
         return SyncDepth(
             d, m, c, s.outWidth, s.outHeight, s.confidence, s.usable, s.personCoverage, prepMs, depthMs, segMs, finishMs, waitMs,
-            delegate
+            delegate,
+            rangeScore = s.rangeScore,
+            edgeScore = s.edgeScore
         )
     }
 
