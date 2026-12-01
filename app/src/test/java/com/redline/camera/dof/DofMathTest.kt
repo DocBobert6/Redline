@@ -407,10 +407,11 @@ class DofMathTest {
         fun af(m: Double) = DofMath.FocusDistance(m, DofMath.SOURCE_AF, 1.0 / m)
         // the object: half the frame's long side at 0.19 m, 35 mm: 0.5 x 0.19 x 36 / 35 = 0.098 m, confident mask
         val obj = box(40, 112, 20, 80, 0.95f)
-        val small = DofMath.personCheck(obj, w, h, af(0.19), 35.0)
+        // B33.3: with a face (else under 0.3 m nothing is a person); the extent between the 5 % percentiles: 66 px of 144
+        val small = DofMath.personCheck(obj, w, h, af(0.19), 35.0, faces = 1)
         assertTrue(!small.person)
         assertTrue(small.reason, small.reason.startsWith("too small for a person"))
-        assertEquals(0.098, small.extentM!!, 0.002)
+        assertEquals(0.0896, small.extentM!!, 0.002)
         // the same mask at 0.45 m (0.23 m): a face fills it
         assertTrue(DofMath.personCheck(obj, w, h, af(0.45), 35.0).person)
         // beyond close range the size is not judged (the AF may be on something else)
@@ -424,6 +425,58 @@ class DofMathTest {
         // nothing (or too little) above 0.5
         assertEquals(DofMath.PERSON_NONE, DofMath.personCheck(box(0, 3, 0, 3, 0.9f), w, h, af(1.5), 35.0).reason)
         assertEquals(DofMath.PERSON_NONE, DofMath.personCheck(null, w, h, af(1.5), 35.0).reason)
-        assertEquals(DofMath.PERSON_OK, DofMath.personCheck(obj, w, h, af(1.5), 35.0).reason)
+        assertEquals("person (p 0.95)", DofMath.personCheck(obj, w, h, af(1.5), 35.0).reason)
+    }
+
+    /** B33.3: the 12:33 run: a small object at 0.19 m still passed, its "person" region joined with the screen behind. */
+    @Test
+    fun personCheckB333() {
+        val w = 144
+        val h = 96
+        fun af(m: Double) = DofMath.FocusDistance(m, DofMath.SOURCE_AF, 1.0 / m)
+        fun region(p: Float, inside: (Int, Int) -> Boolean) = FloatArray(w * h) { i -> if (inside(i % w, i / w)) p else 0.02f }
+        val big = region(0.95f) { x, y -> x in 10 until 134 && y in 5 until 90 }
+        // at or under 0.3 m: no face, no person, whatever the mask
+        val close = DofMath.personCheck(big, w, h, af(0.187), 35.0)
+        assertTrue(!close.person)
+        assertTrue(close.reason, close.reason.startsWith("too close for a person without a face"))
+        assertTrue(DofMath.personCheck(big, w, h, af(0.187), 35.0, faces = 1).person)
+        // a face-sized object with a thin stray arm (bounding box 0.35 m, the body of the region 0.11 m) at 0.4 m
+        val ragged = region(0.95f) { x, y -> (x in 60 until 90 && y in 30 until 70) || (y == 50 && x in 20 until 144) }
+        val r = DofMath.personCheck(ragged, w, h, af(0.4), 35.0)
+        assertTrue(r.reason, !r.person && r.reason.startsWith("too small for a person"))
+        // an ambiguous (p 0.75) plain box is not a person; with a head on shoulders it is
+        val boxy = region(0.75f) { x, y -> x in 40 until 104 && y in 10 until 96 }
+        val b = DofMath.personCheck(boxy, w, h, af(1.5), 35.0)
+        assertTrue(b.reason, !b.person && b.reason.startsWith("ambiguous region"))
+        val bust = region(0.75f) { x, y -> (y in 10 until 40 && x in 60 until 84) || (y in 40 until 96 && x in 30 until 114) }
+        assertTrue(DofMath.personCheck(bust, w, h, af(1.5), 35.0).person)
+        // upright matters: a bust lying on its side in the still, head at the right (rotation 270 puts it on top, 90 under)
+        val side = region(0.75f) { x, y -> (x in 104 until 134 && y in 36 until 60) || (x in 48 until 104 && y in 6 until 90) }
+        assertTrue(DofMath.headAndShoulders(DofMath.personRegions(side, w, h).first(), w, h, 270))
+        assertTrue(!DofMath.headAndShoulders(DofMath.personRegions(side, w, h).first(), w, h, 90))
+    }
+
+    /** B33.3: the object confidence from the depth map alone (no person term). */
+    @Test
+    fun objectConfidenceFromDepth() {
+        val w = 120
+        val h = 80
+        // a near object in the middle, the background receding behind it
+        val depth = FloatArray(w * h) { i ->
+            val x = i % w
+            val y = i / w
+            if (x in 40 until 80 && y in 15 until 75) 0.9f else 0.2f + 0.2f * y / h
+        }
+        val on = DofMath.objectConfidence(depth, w, h, 0.5, 0.5, 1.0, 0.6)
+        assertTrue("on the object: $on", on.confidence >= DofMath.CLOSE_MIN_CONFIDENCE)
+        assertTrue(on.separation > 0.6)
+        assertTrue(on.basis, on.basis.startsWith("object (separation"))
+        // a flat depth map: no separation
+        val flat = DofMath.objectConfidence(FloatArray(w * h) { 0.5f }, w, h, 0.5, 0.5, 1.0, 0.6)
+        assertEquals(0.0, flat.confidence, 1e-9)
+        // the range and edge terms scale it
+        assertTrue(DofMath.objectConfidence(depth, w, h, 0.5, 0.5, 0.3, 0.6).confidence < on.confidence)
+        assertTrue(DofMath.objectConfidence(depth, w, h, 0.5, 0.5, 1.0, 0.0).confidence < on.confidence)
     }
 }

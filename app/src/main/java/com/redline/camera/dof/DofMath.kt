@@ -387,6 +387,23 @@ object DofMath {
     const val PERSON_OK = "person"
     const val PERSON_NONE = "no person region"
 
+    /**
+     * B33.3: at a calibrated AF distance at or under this (metres) a segmenter region counts as a person only with a face
+     * detected (device run 2026-12-01 12:33: a small object at 0.19 m passed the B33.2 check and its plane came out wrong).
+     */
+    const val PERSON_FACE_ONLY_M = 0.3
+
+    /** B33.3: a region under this mean probability is ambiguous and needs a head-and-shoulders outline. */
+    const val PERSON_CLEAR_PROB = 0.85
+
+    /** B33.3: the region's extent is taken between these percentiles of its pixel coordinates (not its bounding box). */
+    const val PERSON_EXTENT_PCT = 0.05
+
+    /** B33.3: head and shoulders: the top [HEAD_ROWS] of the region at most [HEAD_MAX_WIDTH] of its widest row in the top [SHOULDER_ROWS]. */
+    const val HEAD_ROWS = 0.1
+    const val SHOULDER_ROWS = 0.4
+    const val HEAD_MAX_WIDTH = 0.7
+
     /** B33.2: [person] true when a segmenter region counts as a person; [reason] is [PERSON_OK] or why not. */
     data class PersonCheck(val person: Boolean, val reason: String, val meanProb: Double? = null, val extentM: Double? = null)
 
@@ -398,31 +415,54 @@ object DofMath {
      * and, at close range with a calibrated AF distance, a longest extent of at least [PERSON_MIN_EXTENT_M] at that
      * distance (the frame's long side spans focus x 36 mm / [focalMm], full-frame equivalent). Otherwise the mask is not
      * used at all (focus point, snap, close-range rules and the bokeh all take the non-person path).
+     *
+     * B33.3 (12:33 run: the B33.2 check still passed a small object at 0.19 m, and the plane landed behind it):
+     * - the extent is between the [PERSON_EXTENT_PCT] percentiles of the region's columns and rows, so a ragged region's
+     *   stray arm (an object and a screen behind it joined) does not make it person-sized;
+     * - at a calibrated AF at or under [PERSON_FACE_ONLY_M] no region is a person unless [faces] > 0 (null: no face
+     *   detection, so none);
+     * - a region under [PERSON_CLEAR_PROB] mean probability needs a head-and-shoulders outline upright ([rotation]: clockwise
+     *   degrees to upright): its top [HEAD_ROWS] rows at most [HEAD_MAX_WIDTH] of its widest row in the top [SHOULDER_ROWS].
+     * A person's reason carries its numbers: "person (p 0.91, 0.42 m)".
      */
-    fun personCheck(mask: FloatArray?, w: Int, h: Int, focus: FocusDistance?, focalMm: Double): PersonCheck {
+    fun personCheck(
+        mask: FloatArray?,
+        w: Int,
+        h: Int,
+        focus: FocusDistance?,
+        focalMm: Double,
+        rotation: Int = 0,
+        faces: Int? = null
+    ): PersonCheck {
         if (mask == null || w <= 0 || h <= 0 || mask.size < w * h) return PersonCheck(false, PERSON_NONE)
         val regions = personRegions(mask, w, h).filter { it.size >= SNAP_MIN_REGION * w * h }.sortedByDescending { it.size }
         if (regions.isEmpty() || regions.sumOf { it.size } < MIN_PERSON_COVERAGE * w * h) return PersonCheck(false, PERSON_NONE)
-        val physical = focus != null && focus.source == SOURCE_AF && focus.metres <= CLOSE_RANGE_M && focalMm > 1.0
+        val calibrated = focus != null && focus.source == SOURCE_AF && focalMm > 1.0
+        if (calibrated && focus!!.metres <= PERSON_FACE_ONLY_M && !(faces != null && faces > 0)) {
+            return PersonCheck(
+                false,
+                "too close for a person without a face (AF %.2f m <= %.2f m)".format(focus.metres, PERSON_FACE_ONLY_M)
+            )
+        }
+        val physical = calibrated && focus!!.metres <= CLOSE_RANGE_M
         val frameLongM = if (physical) focus!!.metres * FF_WIDTH_MM / focalMm else 0.0
         var best: PersonCheck? = null
         for (reg in regions) {
             var sum = 0.0
-            var x0 = w
-            var x1 = -1
-            var y0 = h
-            var y1 = -1
-            for (i in reg) {
+            val xs = IntArray(reg.size)
+            val ys = IntArray(reg.size)
+            for ((k, i) in reg.withIndex()) {
                 sum += mask[i]
-                val x = i % w
-                val y = i / w
-                if (x < x0) x0 = x
-                if (x > x1) x1 = x
-                if (y < y0) y0 = y
-                if (y > y1) y1 = y
+                xs[k] = i % w
+                ys[k] = i / w
             }
             val mean = sum / reg.size
-            val extent = if (physical) max(x1 - x0 + 1, y1 - y0 + 1).toDouble() / max(w, h) * frameLongM else null
+            xs.sort()
+            ys.sort()
+            val lo = (PERSON_EXTENT_PCT * (reg.size - 1)).toInt()
+            val hi = ((1.0 - PERSON_EXTENT_PCT) * (reg.size - 1)).toInt()
+            val span = max(xs[hi] - xs[lo] + 1, ys[hi] - ys[lo] + 1)
+            val extent = if (physical) span.toDouble() / max(w, h) * frameLongM else null
             val c = when {
                 mean < PERSON_MIN_MEAN_PROB ->
                     PersonCheck(false, "low person probability (%.2f < %.2f)".format(mean, PERSON_MIN_MEAN_PROB), mean, extent)
@@ -433,12 +473,97 @@ object DofMath {
                         mean,
                         extent
                     )
-                else -> PersonCheck(true, PERSON_OK, mean, extent)
+                mean < PERSON_CLEAR_PROB && !headAndShoulders(reg, w, h, rotation) ->
+                    PersonCheck(false, "ambiguous region without a head-and-shoulders outline (p %.2f)".format(mean), mean, extent)
+                else -> PersonCheck(
+                    true,
+                    if (extent != null) "$PERSON_OK (p %.2f, %.2f m)".format(mean, extent) else "$PERSON_OK (p %.2f)".format(mean),
+                    mean,
+                    extent
+                )
             }
             if (c.person) return c
             if (best == null) best = c
         }
         return best ?: PersonCheck(false, PERSON_NONE)
+    }
+
+    /** B33.3: the region (still pixel indices of a w x h map) upright has a head narrower than its shoulders (see [personCheck]). */
+    fun headAndShoulders(reg: IntArray, w: Int, h: Int, rotation: Int): Boolean {
+        val rot = ((rotation % 360) + 360) % 360
+        val uw = if (rot == 90 || rot == 270) h else w
+        val uh = if (rot == 90 || rot == 270) w else h
+        val minU = IntArray(uh) { Int.MAX_VALUE }
+        val maxU = IntArray(uh) { -1 }
+        var top = uh
+        var bottom = -1
+        for (i in reg) {
+            val (fu, fv) = stillToUpright((i % w + 0.5) / w, (i / w + 0.5) / h, rot)
+            val u = Math.floor(fu * uw).toInt().coerceIn(0, uw - 1)
+            val v = Math.floor(fv * uh).toInt().coerceIn(0, uh - 1)
+            if (u < minU[v]) minU[v] = u
+            if (u > maxU[v]) maxU[v] = u
+            if (v < top) top = v
+            if (v > bottom) bottom = v
+        }
+        val rows = bottom - top + 1
+        if (rows < 10) return false
+        val width = { v: Int -> if (maxU[v] < 0) 0 else maxU[v] - minU[v] + 1 }
+        val headEnd = top + max(1, Math.round(HEAD_ROWS * rows).toInt())
+        val shoulderEnd = top + max(2, Math.round(SHOULDER_ROWS * rows).toInt())
+        val head = (top until headEnd).maxOf(width)
+        val shoulders = (top until shoulderEnd).maxOf(width)
+        return shoulders > 0 && head <= HEAD_MAX_WIDTH * shoulders
+    }
+
+    /**
+     * B33.3: the focus guard's windows (still 0..1) for a focus choice: the subject the camera focused on, which must not
+     * come out blurred. That is the focus point itself: a fresh tap kept as it is; a tap snapped to a person, the snapped
+     * point (the AF confirmed the person, the tap beside them is meant to blur); no tap, the person or the frame centre
+     * the AF region sits on without a tap; a stale tap, the person (else the tap).
+     */
+    fun guardPoints(choice: FocusChoice): List<Pair<Float, Float>> = listOf(choice.x.toFloat() to choice.y.toFloat())
+
+    /** B33.3: the separation (share of the depth range) at which the object term reaches 0 and 1. */
+    const val OBJECT_SEP_LO = 0.12
+    const val OBJECT_SEP_HI = 0.35
+
+    /** B33.3: the object confidence and its terms (see [objectConfidence]). */
+    data class ObjectConfidence(val confidence: Double, val separation: Double, val rangeScore: Double, val edgeScore: Double) {
+        val basis: String get() = "object (separation %.2f, range %.2f, edges %.2f)".format(separation, rangeScore, edgeScore)
+    }
+
+    /**
+     * B33.3: the depth confidence of a still whose subject is not a person, from the depth map alone (device run
+     * 2026-12-01 12:33: an object on a laptop scored 0.00-0.31 because the B31.1 confidence multiplies in the person term,
+     * computed from whatever the segmenter marked, so a spurious "person" behind the object zeroed it). The focus
+     * region's depth (the bokeh's own window median at ([fx], [fy])) against the bulk of the frame on its other side: its
+     * separation is max(r - p25, p75 - r) / (p98 - p2), scored smoothstep([OBJECT_SEP_LO], [OBJECT_SEP_HI]); times the
+     * analysis' mask-free terms: the depth range ([rangeScore]) and the depth edges agreeing with the image
+     * (0.4 + 0.6 x [edgeScore]).
+     */
+    fun objectConfidence(
+        depth: FloatArray,
+        w: Int,
+        h: Int,
+        fx: Double,
+        fy: Double,
+        rangeScore: Double,
+        edgeScore: Double
+    ): ObjectConfidence {
+        if (w < 3 || h < 3 || depth.size < w * h) return ObjectConfidence(0.0, 0.0, rangeScore, edgeScore)
+        val n = w * h
+        val sorted = depth.copyOf(n)
+        sorted.sort()
+        val q = { p: Double -> sorted[(p * (n - 1)).toInt().coerceIn(0, n - 1)].toDouble() }
+        val span = max(q(0.98) - q(0.02), 1e-6)
+        val r = windowMedian(depth, w, h, fx, fy)
+        val sep = (max(r - q(0.25), q(0.75) - r) / span).coerceIn(0.0, 1.0)
+        val t = ((sep - OBJECT_SEP_LO) / (OBJECT_SEP_HI - OBJECT_SEP_LO)).coerceIn(0.0, 1.0)
+        val sepScore = t * t * (3 - 2 * t)
+        val range = rangeScore.coerceIn(0.0, 1.0)
+        val edge = edgeScore.coerceIn(0.0, 1.0)
+        return ObjectConfidence(sepScore * range * (0.4 + 0.6 * edge), sep, range, edge)
     }
 
     /** B33.1: AF distance at or below which a still counts as close range (the in-focus band and the checks below). */

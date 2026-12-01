@@ -367,7 +367,15 @@ object RedlineNative {
          * predicted radius is at least [halfAbovePx] (0: never).
          */
         val matte: Boolean = false,
-        val halfAbovePx: Float = 0f
+        val halfAbovePx: Float = 0f,
+        /**
+         * B33.3: the focus guard's windows (centres 0..1 of the still, at most two; empty: off). After the render the
+         * detail in each is compared with the sharp still's; a window that lost more than [guardMaxLoss] of it rejects
+         * the render (not applied, reason "focus_region_blurred (ratio r)"; the still then holds the rejected render).
+         */
+        val guardPoints: List<Pair<Float, Float>> = emptyList(),
+        val guardHalfDiag: Float = 0.04f,
+        val guardMaxLoss: Float = 0.15f
     )
 
     /**
@@ -402,7 +410,7 @@ object RedlineNative {
         val confidence: Float
     )
 
-    private const val BOKEH_STATS = 42
+    private const val BOKEH_STATS = 44
 
     /** bokeh.h kBokehInheritNice. */
     private const val INHERIT_NICE = -1000
@@ -441,11 +449,11 @@ object RedlineNative {
             "gain_map" to v[26].toDouble(),
             "write_back" to v[27].toDouble()
         ).also {
-            // B33.2: the matte composite's own stages
-            if (v[37] > 0f || v[38] > 0f) {
-                it["half_downsample"] = v[36].toDouble()
-                it["matte"] = v[37].toDouble()
-                it["upsample_composite"] = v[38].toDouble()
+            // B33.2: the matte composite's own stages (B33.3: read from their real slots, 37..39; v[35] is a spare 0)
+            if (v[36] > 0f) {
+                it["half_downsample"] = v[37].toDouble()
+                it["matte"] = v[38].toDouble()
+                it["upsample_composite"] = v[39].toDouble()
             }
         }
         val threads = v[28].toInt()
@@ -458,10 +466,17 @@ object RedlineNative {
         val callerNice = v[33].toInt()
         val regions = v[34].toInt()
 
-        /** B33.2: 1 or 2 (half resolution), and the matte stages (ms; in [stagesMs] too when the matte ran). */
-        val renderScale = v[35].toInt().coerceAtLeast(1)
-        val matteRows = v[39].toInt()
-        val spareCores = v[40].toInt()
+        /**
+         * B33.2: 1 or 2 (half resolution), the matte rows and the big cores spared. B33.3: these were read one slot early
+         * in alpha.3 (render_scale from the spare 0, spare_cores from the matte rows).
+         */
+        val renderScale = v[36].toInt().coerceAtLeast(1)
+        val matteRows = v[40].toInt()
+        val spareCores = v[41].toInt()
+
+        /** B33.3: the focus guard: detail kept in the focus region (blurred / sharp gradient energy; < 0 = not measured). */
+        val focusDetailRatio: Float? = v.getOrNull(42)?.takeIf { it >= 0f }
+        val focusGuarded = (v.getOrNull(43) ?: 0f) > 0.5f
     }
 
     /**
@@ -487,7 +502,14 @@ object RedlineNative {
         val lensV = floatArrayOf(
             lens.focalMm, lens.aperture, lens.focusDistanceM, lens.focusX, lens.focusY, lens.phoneEquivalentAperture,
             lens.farDistanceM, lens.maxCoc, depth.confidence, lens.focusBandDiopters, if (lens.matte) 1f else 0f, lens.halfAbovePx,
-            spareBigCores.toFloat()
+            spareBigCores.toFloat(),
+            lens.guardPoints.size.coerceAtMost(2).toFloat(),
+            lens.guardPoints.getOrNull(0)?.first ?: 0.5f,
+            lens.guardPoints.getOrNull(0)?.second ?: 0.5f,
+            lens.guardPoints.getOrNull(1)?.first ?: 0.5f,
+            lens.guardPoints.getOrNull(1)?.second ?: 0.5f,
+            lens.guardHalfDiag,
+            lens.guardMaxLoss
         )
         val toneV = floatArrayOf(tone.curveLo, tone.curveHi, tone.kneeEv, tone.slope)
         val stats = FloatArray(BOKEH_STATS)
@@ -1060,7 +1082,21 @@ object RedlineNative {
         uvPixelStride: Int
     ): String?
 
+    /**
+     * B33.3: pins the calling thread, and the threads it starts afterwards, to every allowed CPU but the highest-numbered
+     * big core ([spare]; left to the camera while the viewfinder shows), or back to all of them. Returns the CPU ids
+     * (empty when not pinned or the library is missing).
+     */
     @JvmStatic
+    fun pinCallerSpareTop(spare: Boolean): List<Int> {
+        if (!load().loaded) return emptyList()
+        val m = runCatching { nativePinCallerSpareTop(spare) }.getOrDefault(0L)
+        return (0 until 64).filter { (m ushr it) and 1L == 1L }
+    }
+
+    @JvmStatic
+    private external fun nativePinCallerSpareTop(spare: Boolean): Long
+
     private external fun nativeBokehRender(
         still: Bitmap,
         lens: FloatArray,

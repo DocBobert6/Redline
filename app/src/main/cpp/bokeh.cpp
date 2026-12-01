@@ -2883,8 +2883,34 @@ void boxMean(std::vector<float>& v, int w, int h, int nc, int r, Exec& ex) {
 // filter (He et al.) on the sharp still's encoded luma moves the alpha transition onto the image edge. It runs over the
 // whole bounding box of the transition (no tiles, so no seams); outside it alpha is exactly 0 or 1. The radius itself
 // (and so the blur) still follows the depth continuously; the matte only decides how much of the sharp pixel shows.
+// B33.3: the caller pinned with the workers for the whole matte render (alpha.3: renderImpl restored the caller's mask
+// on return, so the matte and up-sample stages ran on any CPU, little cores included: cpus [0..6] on the device).
+struct CallerPin {
+#if defined(__linux__)
+    cpu_set_t prev;
+    int tid = 0;
+    bool pinned = false;
+#endif
+    explicit CallerPin(const BokehParams& p) {
+#if defined(__linux__)
+        CPU_ZERO(&prev);
+        tid = threadId();
+        pinned = p.bigCores && bigSet() != nullptr && sched_getaffinity(tid, sizeof(prev), &prev) == 0;
+        if (pinned) pinThread(tid, p.spareBigCores > 0 ? 2 : 1);
+#else
+        (void)p;
+#endif
+    }
+    ~CallerPin() {
+#if defined(__linux__)
+        if (pinned) sched_setaffinity(tid, sizeof(prev), &prev);
+#endif
+    }
+};
+
 std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, const BokehParams& p, BokehStats& st) {
     const auto t0 = Clock::now();
+    const CallerPin callerPin(p);
     const int w = im.w, h = im.h;
     const int q = (p.halfAbove > 0.0f && w >= 64 && h >= 64 && predictedBgRadius(p, w) >= p.halfAbove) ? 2 : 1;
     MapOut mo;
@@ -3188,6 +3214,110 @@ std::string bokehRadiusMap(const float* rgb, int width, int height, std::size_t 
     return radiusMapImpl(im, depth, p, map, mapW, mapH, stats, ex);
 }
 
+namespace {
+
+// B33.3: the focus guard around a render (see BokehParams::guardCount).
+struct Guard {
+    struct Win {
+        int x0, y0, x1, y1;
+        double sharp;
+    };
+    std::vector<Win> wins;
+    Guard(const Still& im, const BokehParams& p) {
+        for (int i = 0; i < std::min(std::max(p.guardCount, 0), 2); ++i) {
+            Win g{};
+            bokehGuardWindow(im.w, im.h, p.guardX[i], p.guardY[i], p.guardHalf, g.x0, g.y0, g.x1, g.y1);
+            g.sharp = bokehWindowDetail(im.rgba, im.rgb, im.stride, im.w, im.h, g.x0, g.y0, g.x1, g.y1);
+            wins.push_back(g);
+        }
+    }
+    void judge(const Still& im, const BokehParams& p, BokehStats& st) const {
+        if (!st.applied) return;
+        float worst = -1.0f;
+        for (const Win& g : wins) {
+            if (!(g.sharp >= kGuardMinDetail)) continue;
+            const double after = bokehWindowDetail(im.rgba, im.rgb, im.stride, im.w, im.h, g.x0, g.y0, g.x1, g.y1);
+            const float r = static_cast<float>(after / g.sharp);
+            if (worst < 0.0f || r < worst) worst = r;
+        }
+        st.focusRatio = worst;
+        if (worst >= 0.0f && worst < 1.0f - p.guardMaxLoss) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "focus_region_blurred (ratio %.2f)", static_cast<double>(worst));
+            st.reason = buf;
+            st.applied = false;
+            st.focusGuarded = true;
+        }
+    }
+};
+
+std::string guarded(Still& im, const BokehTone& tone, const BokehDepth& depth, const BokehParams& p, BokehStats& stats) {
+    const Guard g(im, p);
+    const std::string err = p.matte ? renderMatte(im, tone, depth, p, stats) : renderImpl(im, tone, depth, p, stats);
+    if (err.empty()) g.judge(im, p, stats);
+    return err;
+}
+
+}  // namespace
+
+void bokehGuardWindow(int w, int h, float fx, float fy, float half, int& x0, int& y0, int& x1, int& y1) {
+    const double diag = std::hypot(static_cast<double>(w), static_cast<double>(h));
+    const int r = std::max(2, static_cast<int>(std::lround(std::max(half, 0.0f) * diag)));
+    const int cx = std::min(std::max(static_cast<int>(std::floor(static_cast<double>(fx) * w)), 0), w - 1);
+    const int cy = std::min(std::max(static_cast<int>(std::floor(static_cast<double>(fy) * h)), 0), h - 1);
+    x0 = std::max(cx - r, 0);
+    y0 = std::max(cy - r, 0);
+    x1 = std::min(cx + r + 1, w);
+    y1 = std::min(cy + r + 1, h);
+}
+
+double bokehWindowDetail(const std::uint8_t* rgba, const float* rgb, std::size_t stride, int w, int h, int x0, int y0, int x1, int y1) {
+    x0 = std::max(x0, 1);
+    y0 = std::max(y0, 1);
+    x1 = std::min(x1, w - 1);
+    y1 = std::min(y1, h - 1);
+    if (x1 <= x0 || y1 <= y0 || (rgba == nullptr && rgb == nullptr)) return 0.0;
+    const auto luma = [&](int x, int y) -> double {
+        if (rgba != nullptr) {
+            const std::uint8_t* q = rgba + static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x) * 4;
+            return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+        }
+        const float* q = rgb + static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x) * 3;
+        return 255.0 * (0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2]);
+    };
+    double sum = 0;
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x) {
+            const double gx = 0.5 * (luma(x + 1, y) - luma(x - 1, y));
+            const double gy = 0.5 * (luma(x, y + 1) - luma(x, y - 1));
+            sum += gx * gx + gy * gy;
+        }
+    return sum / (static_cast<double>(x1 - x0) * (y1 - y0));
+}
+
+std::uint64_t bokehPinCallerSpareTop(bool spare) {
+#if defined(__linux__)
+    const int tid = threadId();
+    const cpu_set_t& all = allowedSet();
+    cpu_set_t s = all;
+    const cpu_set_t* b = bigSet();
+    if (spare && b != nullptr) {
+        int top = -1;
+        for (int c = 0; c < 64; ++c)
+            if (CPU_ISSET(c, b)) top = c;
+        if (top >= 0) CPU_CLR(top, &s);
+    }
+    if (CPU_COUNT(&s) < 1 || sched_setaffinity(tid, sizeof(s), &s) != 0) return 0;
+    std::uint64_t m = 0;
+    for (int c = 0; c < 64; ++c)
+        if (CPU_ISSET(c, &s)) m |= std::uint64_t{1} << c;
+    return m;
+#else
+    (void)spare;
+    return 0;
+#endif
+}
+
 std::string bokehRender(std::uint8_t* rgba, int width, int height, std::size_t strideBytes, const BokehTone& tone, const BokehDepth& depth,
                         const BokehParams& p, BokehStats& stats) {
     if (rgba == nullptr || strideBytes < static_cast<std::size_t>(width) * 4) return "bad still buffer";
@@ -3196,7 +3326,7 @@ std::string bokehRender(std::uint8_t* rgba, int width, int height, std::size_t s
     im.stride = strideBytes;
     im.w = width;
     im.h = height;
-    return p.matte ? renderMatte(im, tone, depth, p, stats) : renderImpl(im, tone, depth, p, stats);
+    return guarded(im, tone, depth, p, stats);
 }
 
 std::string bokehRenderFloat(float* rgb, int width, int height, std::size_t strideFloats, const BokehTone& tone, const BokehDepth& depth,
@@ -3207,7 +3337,7 @@ std::string bokehRenderFloat(float* rgb, int width, int height, std::size_t stri
     im.stride = strideFloats;
     im.w = width;
     im.h = height;
-    return p.matte ? renderMatte(im, tone, depth, p, stats) : renderImpl(im, tone, depth, p, stats);
+    return guarded(im, tone, depth, p, stats);
 }
 
 }  // namespace redline
