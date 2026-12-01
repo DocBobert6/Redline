@@ -147,7 +147,9 @@ class DofStage(context: Context, val depth: DepthService) {
         /** B31.1: pin the bokeh workers to the cores above the little cluster. */
         val bigCores: Boolean = true,
         /** B40: the tap is older than the current AF scene ([DofMath.tapStale]): not reused for the focus plane. */
-        val tapStale: Boolean = false
+        val tapStale: Boolean = false,
+        /** B33.2: big cores left to the camera (1 while the viewfinder shows, see [VF_SPARE_BIG_CORES]). */
+        val spareBigCores: Int = 0
     )
 
     /** B31.1: what rewriting the saved photo in place did. */
@@ -302,6 +304,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 still = still,
                 threads = if (vf) vfThreads else MAX_THREADS,
                 nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE,
+                spareBigCores = if (vf) VF_SPARE_BIG_CORES else 0,
                 lowMemory = runCatching { lowMemory() }.getOrDefault(false),
                 // B33.1: the big cores whether or not the viewfinder shows (3 threads leave one of the four to the preview)
                 bigCores = true
@@ -337,7 +340,11 @@ class DofStage(context: Context, val depth: DepthService) {
             }
             job.bokehAtMs = SystemClock.elapsedRealtime()
             val vf = runCatching { viewfinderActive() }.getOrDefault(true)
-            val r = r0.copy(threads = if (vf) vfThreads else MAX_THREADS, nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE)
+            val r = r0.copy(
+                threads = if (vf) vfThreads else MAX_THREADS,
+                nice = if (vf) VF_NICE else WorkerGovernor.IDLE_NICE,
+                spareBigCores = if (vf) VF_SPARE_BIG_CORES else 0
+            )
             bokehFpsMin = null
             bokehRunning = true
             val out = try {
@@ -433,7 +440,10 @@ class DofStage(context: Context, val depth: DepthService) {
         internal val t0: Long = 0L,
         internal val maps: DepthService.SyncDepth? = null,
         internal val choice: DofMath.FocusChoice? = null,
-        internal val close: DofMath.CloseRange? = null
+        internal val close: DofMath.CloseRange? = null,
+        /** B33.2: the segmenter mask when it passed [DofMath.personCheck], else null (the non-person path). */
+        internal val personMask: FloatArray? = null,
+        internal val personCheck: String? = null
     )
 
     private fun skipOutcome(
@@ -487,11 +497,14 @@ class DofStage(context: Context, val depth: DepthService) {
             if (!maps.usable) {
                 return skip("low confidence (%.2f < 0.35)".format(maps.confidence), handled = true, open = true, extra = withDepth)
             }
+            // B33.2: the mask only when its region is a plausible person
+            val pc = DofMath.personCheck(maps.mask, maps.width, maps.height, r.focus, r.focalMm)
+            val mask = if (pc.person) maps.mask else null
             val choice = DofMath.chooseFocus(
                 r.tap,
                 r.tapStale,
                 maps.depth,
-                maps.mask,
+                mask,
                 maps.width,
                 maps.height,
                 r.focus,
@@ -503,7 +516,7 @@ class DofStage(context: Context, val depth: DepthService) {
             // B33.1: close range: the in-focus band, and a non-person subject saved sharp when its depth is not reliable
             val close = DofMath.closeRange(
                 maps.depth,
-                maps.mask,
+                mask,
                 maps.width,
                 maps.height,
                 fx,
@@ -520,11 +533,12 @@ class DofStage(context: Context, val depth: DepthService) {
                     tapXy = r.tap,
                     snapCheck = choice.snapCheck,
                     focusBandDiopters = close.bandDiopters,
-                    closeMismatchDiopters = close.mismatchDiopters
+                    closeMismatchDiopters = close.mismatchDiopters,
+                    personCheck = pc.reason
                 )
             }
             close.skip?.let { return skip(it, handled = true, open = true, extra = withClose) }
-            return Prepared(null, true, n, t0, maps, choice, close)
+            return Prepared(null, true, n, t0, maps, choice, close, mask, pc.reason)
         } catch (t: Throwable) {
             Log.w(TAG, "DOF depth failed; saving sharp", t)
             return skip("${DofReport.SKIP_ERROR}: ${t.javaClass.simpleName}: ${t.message}", handled = true, open = true)
@@ -559,7 +573,9 @@ class DofStage(context: Context, val depth: DepthService) {
                 focusX = fx.toFloat(),
                 focusY = fy.toFloat(),
                 phoneEquivalentAperture = phoneN.toFloat(),
-                focusBandDiopters = close.bandDiopters.toFloat()
+                focusBandDiopters = close.bandDiopters.toFloat(),
+                matte = true,
+                halfAbovePx = HALF_RES_ABOVE_PX
             )
             val gain = gainIn(r.hdr)
             val gainOut = gain?.let { FloatArray(it.values.size) }
@@ -574,7 +590,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 gainH = gain?.h ?: 0,
                 gainOut = gainOut
             )
-            val bd = RedlineNative.BokehDepth(maps.depth, maps.mask, maps.confidenceMap, maps.width, maps.height, maps.confidence)
+            val bd = RedlineNative.BokehDepth(maps.depth, p.personMask, maps.confidenceMap, maps.width, maps.height, maps.confidence)
             val b0 = SystemClock.elapsedRealtime()
             val res = withNice(r.nice) {
                 RedlineNative.bokehRender(
@@ -585,7 +601,8 @@ class DofStage(context: Context, val depth: DepthService) {
                     threads = r.threads,
                     workMax = WORK_MAX,
                     nice = r.nice,
-                    bigCores = r.bigCores
+                    bigCores = r.bigCores,
+                    spareBigCores = r.spareBigCores
                 )
             }
             val bokehMs = SystemClock.elapsedRealtime() - b0
@@ -632,7 +649,10 @@ class DofStage(context: Context, val depth: DepthService) {
                 workerNice = res.workerNice.takeIf { res.applied },
                 bigCores = res.bigCoresAvailable && r.bigCores,
                 focusBandDiopters = close.bandDiopters,
-                closeMismatchDiopters = close.mismatchDiopters
+                closeMismatchDiopters = close.mismatchDiopters,
+                personCheck = p.personCheck,
+                renderScale = if (res.applied) res.renderScale else null,
+                spareCores = if (res.applied) res.spareCores else null
             )
             return Outcome(shot, hdr, depthHandled = true, windowOpen = true)
         } catch (t: Throwable) {
@@ -765,7 +785,9 @@ class DofStage(context: Context, val depth: DepthService) {
                     focusDistanceM = num(m["focus_distance_m"]).toFloat(),
                     focusX = fx.toFloat(),
                     focusY = fy.toFloat(),
-                    phoneEquivalentAperture = num(m["phone_equivalent_aperture"]).toFloat()
+                    phoneEquivalentAperture = num(m["phone_equivalent_aperture"]).toFloat(),
+                    matte = true,
+                    halfAbovePx = HALF_RES_ABOVE_PX
                 )
                 val bd = RedlineNative.BokehDepth(png.channel(0), png.channel(1), png.channel(2), png.width, png.height, conf)
                 val b0 = SystemClock.elapsedRealtime()
@@ -822,11 +844,24 @@ class DofStage(context: Context, val depth: DepthService) {
          * same single frames). The 4th thread is allowed again, only after a job whose preview fps minimum during its bokeh
          * kept >= [DofMath.VF_FPS_HEADROOM]; one under [DofMath.VF_FPS_FLOOR] (29.5) puts the next job back on 3, which
          * leaves one of the four big cores to the preview.
+         * B33.2: never 4 again (device run 2026-12-01: preview minimum 21.8 fps during DOF with all four big cores taken,
+         * the drops camera-side (SENSOR_TIMESTAMP gaps), not display-side: the camera HAL / ISP threads share the big
+         * cores). The bokeh is pinned to 3 of the 4 ([VF_SPARE_BIG_CORES]) at [VF_NICE] 10 with 3 threads.
          */
-        const val VF_MAX_THREADS = 4
+        const val VF_MAX_THREADS = 3
 
-        /** B33.1: the bokeh's nice while the viewfinder shows (was 10; the preview's GL thread runs at -8). */
-        const val VF_NICE = 5
+        /** B33.1: the bokeh's nice while the viewfinder shows (5 in B33.1; B33.2: 10 again, now with a core spared). */
+        const val VF_NICE = 10
+
+        /** B33.2: big cores (the highest-numbered) the bokeh leaves to the camera while the viewfinder shows. */
+        const val VF_SPARE_BIG_CORES = 1
+
+        /**
+         * B33.2: the bokeh renders the blur at half resolution (full-res matte for the in-focus edge) when the background's
+         * predicted radius is at least this (output px). Close range (radius ~90-116 px) took 1.0-1.2 s at full resolution
+         * with the viewfinder up.
+         */
+        const val HALF_RES_ABOVE_PX = 24f
 
         /** B31.1: how long a queued job waits for the capture pipeline to go idle before it runs anyway. */
         const val MAX_IDLE_WAIT_MS = 20_000L
