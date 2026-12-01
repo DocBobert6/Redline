@@ -37,7 +37,8 @@ source for every number marked [PLAN]; the rest is marked [ESTIMATE] with the re
    up-sampled depth edge onto the image edge (hair, glasses frames).
    B33.1 (device run 2026-11-29, a small object at ~0.2 m, no person):
    - in-focus band: the app may pass focus_band_d (diopters, the phone's own depth of field at close range); the
-     defocus |D_s - D| is reduced by it before the CoC (0 = the model above);
+     defocus |D_s - D| is reduced by it before the CoC (0 = the model above); B33.2: eased in (C1) over a second band
+     width, x -> 0 (x <= b), (x - b)^2 / 2b (b..2b), x - 1.5 b beyond, so the blur grows gradually from the band's edge;
    - behind sources at the subject's edge (behind_exclusion, behind_sources): working cells within 2 gr cells of a sharp
      subject cell (|rho| < 1 px, at the focus depth or nearer) that are 0.1 farther or blurred >= 3 px feed the behind
      layers the clean background's local mean (8 x 8-cell blocks, nearest block) instead of their own colour, keeping
@@ -580,7 +581,9 @@ def radius_map(depth: np.ndarray, mask: np.ndarray | None, enc: np.ndarray, p: P
     base = f * f / (p.aperture * (p.focus_m * 1000.0 - f))
     dsd = d_s - dd
     if p.focus_band_d > 0.0:
-        dsd = np.sign(dsd) * np.maximum(np.abs(dsd) - p.focus_band_d, 0.0)
+        # B33.2: eased in over a second band width (C1), not a hard knee
+        b, x = p.focus_band_d, np.abs(dsd)
+        dsd = np.sign(dsd) * np.where(x <= b, 0.0, np.where(x <= 2 * b, (x - b) ** 2 / (2 * b), x - 1.5 * b))
     b = base * dsd / d_s * phone_factor(p.aperture, p.phone_n)
     cap = p.max_coc * w / 2.0
     rho = np.clip(b / FF_WIDTH_MM * w / 2.0, -cap, cap)

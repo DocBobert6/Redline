@@ -2,10 +2,11 @@
 //
 //   bokeh_tool <W> <H> <rgb.f32> <dw> <dh> <depth.f32> <mask.f32|-> <curve.f32> <curveLo> <curveHi>
 //              <gain.f32|-> <gw> <gh> <kneeEv> <slope> <focalMm> <N> <focusM> <focusX> <focusY> <phoneN> <farM>
-//              <maxCoc> <workMax> <confidence> <threads> <out.f32> <radius.f32> [<focusBandD>]
+//              <maxCoc> <workMax> <confidence> <threads> <out.f32> <radius.f32> [<focusBandD> [<matte 0|1> [<halfAbove px>]]]
 //   rgb: W x H x 3 encoded floats (the result is written to out.f32 the same way); radius.f32: the working-grid map.
 //   Prints "applied A kmax K work WW HH r_f R r_bg R scale S cap C person P layers L ms T excluded E edge_tiles N
-//   reason <text>" (B33.1: excluded behind cells, full-res edge tiles).
+//   render_scale Q down_ms D matte_ms M up_ms U total_ms T reason <text>" (B33.1: excluded behind cells, full-res edge tiles;
+//   B33.2: the matte composite's scale and stage timings).
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -36,7 +37,7 @@ void writeAll(const std::string& path, const std::vector<float>& v) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 29 && argc != 30) return fail("expected 28 or 29 arguments (see the header)");
+    if (argc < 29 || argc > 32) return fail("expected 28 to 31 arguments (see the header)");
     int a = 1;
     const int w = std::stoi(argv[a++]), h = std::stoi(argv[a++]);
     std::vector<float> rgb, depth, mask, curve, gain;
@@ -85,7 +86,9 @@ int main(int argc, char** argv) {
     d.confidence = std::stof(argv[a++]);
     p.threads = std::stoi(argv[a++]);
     const std::string outPath = argv[a++], radiusPath = argv[a++];
-    if (argc == 30) p.focusBandD = std::stof(argv[a++]);
+    if (argc >= 30) p.focusBandD = std::stof(argv[a++]);
+    if (argc >= 31) p.matte = std::stoi(argv[a++]) != 0;
+    if (argc >= 32) p.halfAbove = std::stof(argv[a++]);
 
     std::vector<float> map;
     int mw = 0, mh = 0;
@@ -97,9 +100,9 @@ int main(int argc, char** argv) {
     err = redline::bokehRenderFloat(rgb.data(), w, h, static_cast<std::size_t>(w) * 3, tone, d, p, st);
     if (!err.empty()) return fail(err);
     writeAll(outPath, rgb);
-    std::printf("applied %d kmax %d work %d %d r_f %.6f r_bg %.6f scale %.6f cap %.4f person %d layers %d ms %.2f excluded %d edge_tiles %d reason %s\n",
+    std::printf("applied %d kmax %d work %d %d r_f %.6f r_bg %.6f scale %.6f cap %.4f person %d layers %d ms %.2f excluded %d edge_tiles %d render_scale %d down_ms %.1f matte_ms %.1f up_ms %.1f total_ms %.1f reason %s\n",
                 st.applied ? 1 : 0, st.kmax, ms.workW, ms.workH, static_cast<double>(ms.rFocus), static_cast<double>(ms.rBg),
                 static_cast<double>(ms.scale), static_cast<double>(ms.capRadius), ms.onPerson ? 1 : 0, st.layers, st.totalMs, st.excludedCells, st.edgeTiles,
-                st.reason.c_str());
+                st.renderScale, st.downMs, st.matteMs, st.upMs, st.totalMs, st.reason.c_str());
     return 0;
 }
