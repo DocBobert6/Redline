@@ -121,6 +121,9 @@ struct BokehStats {
     // whether it rejected the render.
     float focusRatio = -1.0f;
     bool focusGuarded = false;
+    // B33.4: the matte's colour decision (band pixels the depth matte had as background and the colour made object, and
+    // the reverse), the render px of the background fill's hole and the working cells whose radius it replaced
+    int matteToFg = 0, matteToBg = 0, bgFilledPx = 0, mapFilledCells = 0;
 };
 
 /** In place on RGBA8 (alpha kept). Empty string = success (applied or gated; see stats), else an error. */
