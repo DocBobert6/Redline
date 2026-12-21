@@ -684,7 +684,17 @@ class DofStage(context: Context, val depth: DepthService) {
                 renderScale = if (res.applied || res.focusGuarded) res.renderScale else null,
                 spareCores = if (res.applied || res.focusGuarded) res.spareCores else null,
                 confidenceBasis = p.confidenceBasis,
-                focusGuardRatio = res.focusDetailRatio?.toDouble()
+                focusGuardRatio = res.focusDetailRatio?.toDouble(),
+                matteEdges = if (res.applied || res.focusGuarded) {
+                    linkedMapOf(
+                        "to_object" to res.matteToObject,
+                        "to_background" to res.matteToBackground,
+                        "fill_px" to res.backgroundFillPx,
+                        "radius_cells" to res.radiusFillCells
+                    )
+                } else {
+                    null
+                }
             )
             return Outcome(shot, hdr, depthHandled = true, windowOpen = true)
         } catch (t: Throwable) {

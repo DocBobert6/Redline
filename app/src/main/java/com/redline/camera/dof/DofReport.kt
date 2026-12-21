@@ -69,7 +69,12 @@ data class DofShot(
      */
     val confidenceBasis: String? = null,
     /** B33.3: the focus guard: detail the focus region kept (blurred / sharp; null when not judged). */
-    val focusGuardRatio: Double? = null
+    val focusGuardRatio: Double? = null,
+    /**
+     * B33.4: the colour matte and the background fill: render px moved to the object / to the background by colour, the
+     * render px filled from the background under the object and the radius cells filled (null when not applied).
+     */
+    val matteEdges: Map<String, Int>? = null
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "base" to base,
@@ -117,7 +122,8 @@ data class DofShot(
         "render_scale" to renderScale,
         "spare_cores" to spareCores,
         "confidence_basis" to confidenceBasis,
-        "focus_guard_ratio" to focusGuardRatio?.let { r3(it) }
+        "focus_guard_ratio" to focusGuardRatio?.let { r3(it) },
+        "matte_edges" to matteEdges
     )
 }
 

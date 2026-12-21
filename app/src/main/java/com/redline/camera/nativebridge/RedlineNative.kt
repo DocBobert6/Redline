@@ -410,7 +410,7 @@ object RedlineNative {
         val confidence: Float
     )
 
-    private const val BOKEH_STATS = 44
+    private const val BOKEH_STATS = 48
 
     /** bokeh.h kBokehInheritNice. */
     private const val INHERIT_NICE = -1000
@@ -477,6 +477,15 @@ object RedlineNative {
         /** B33.3: the focus guard: detail kept in the focus region (blurred / sharp gradient energy; < 0 = not measured). */
         val focusDetailRatio: Float? = v.getOrNull(42)?.takeIf { it >= 0f }
         val focusGuarded = (v.getOrNull(43) ?: 0f) > 0.5f
+
+        /**
+         * B33.4: the colour matte (objects): render px it moved to the object (a thin part the depth map missed) and to
+         * the background, the render px of the background fill under the object and the radius cells it filled.
+         */
+        val matteToObject = (v.getOrNull(44) ?: 0f).toInt()
+        val matteToBackground = (v.getOrNull(45) ?: 0f).toInt()
+        val backgroundFillPx = (v.getOrNull(46) ?: 0f).toInt()
+        val radiusFillCells = (v.getOrNull(47) ?: 0f).toInt()
     }
 
     /**
@@ -1083,9 +1092,9 @@ object RedlineNative {
     ): String?
 
     /**
-     * B33.3: pins the calling thread, and the threads it starts afterwards, to every allowed CPU but the highest-numbered
-     * big core ([spare]; left to the camera while the viewfinder shows), or back to all of them. Returns the CPU ids
-     * (empty when not pinned or the library is missing).
+     * B33.3: pins the calling thread, and the threads it starts afterwards, with [spare] to the big cores but the
+     * highest-numbered one (B33.4: [4, 5, 6] on the baseline device; the top one is left to the camera while the
+     * viewfinder shows), or back to every allowed CPU. Returns the CPU ids (empty when not pinned or the library is missing).
      */
     @JvmStatic
     fun pinCallerSpareTop(spare: Boolean): List<Int> {

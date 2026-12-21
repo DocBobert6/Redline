@@ -149,9 +149,10 @@ void bokehGuardWindow(int w, int h, float fx, float fy, float half, int& x0, int
 constexpr double kGuardMinDetail = 4.0;
 
 /**
- * B33.3: pins the calling thread to every allowed CPU but the highest-numbered big core (spare true; the fastest cluster
- * on the baseline device, left to the camera while the viewfinder shows), or back to every allowed CPU (false). Threads
- * the caller spawns afterwards inherit the mask. Returns the pinned set as a bit mask (0: not pinned / not Linux).
+ * B33.3: pins the calling thread, with spare true, to the big cores but the highest-numbered one (B33.4; the fastest
+ * cluster on the baseline device, left to the camera while the viewfinder shows; with fewer than three big cores, every
+ * allowed CPU but the top big one), or back to every allowed CPU (false). Threads the caller spawns afterwards inherit the
+ * mask. Returns the pinned set as a bit mask (0: not pinned / not Linux).
  */
 std::uint64_t bokehPinCallerSpareTop(bool spare);
 

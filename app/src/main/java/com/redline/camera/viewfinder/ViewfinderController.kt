@@ -384,7 +384,8 @@ class ViewfinderController(
         // B33: the limit also holds the preview's reserved core while the viewfinder shows ([WorkerGovernor.reserveForPreview]).
         colourPipeline?.threadLimit = if (b.loaded || b.threads < renderThreads) b.threads else null
         // B33.3: with the viewfinder up the render (this thread and the native threads it starts) leaves the top big core
-        // to the camera, as the DOF bokeh does (12:33 run: 4 camera drops in the render phase, none in the DOF phase)
+        // to the camera, as the DOF bokeh does (12:33 run: 4 camera drops in the render phase, none in the DOF phase).
+        // B33.4: and runs on the other big cores only, as the bokeh does (alpha.4: render_cpus [0..6])
         renderCpus = RedlineNative.pinCallerSpareTop(viewfinderActive).takeIf { it.isNotEmpty() }
     }
 

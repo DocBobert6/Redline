@@ -68,7 +68,12 @@ double msSince(Clock::time_point t) { return std::chrono::duration<double, std::
 // ------------------------------------------------------------------------------------------------ workers
 
 // B31.1: what one render's parallel regions run with, and what they saw.
+std::atomic<std::uint64_t> gExecIds{0};
+
 struct Exec {
+    // B33.4: a render's own id: the pool's workers pin themselves again for every new one (alpha.4 showed cpus [0..7] and
+    // [0..6] on rapid shots: a worker pinned once kept no pin after the system reset its mask, e.g. a cpuset change)
+    const std::uint64_t id = ++gExecIds;
     int threads = 1;
     int nice = kBokehInheritNice;
     bool bigCores = false;
@@ -263,6 +268,7 @@ private:
     void loop(int idx) {
         std::uint32_t seen = 0;
         int myNice = INT_MIN, myBig = -1;
+        std::uint64_t myExec = 0;
         const int tid = threadId();
         for (;;) {
             std::unique_lock<std::mutex> lk(m_);
@@ -280,10 +286,6 @@ private:
                 myNice = nice;
             }
 #endif
-            if (big != myBig) {
-                pinThread(tid, big);
-                myBig = big;
-            }
             // fn and ex are only touched while a claimed task holds the region (and so the render) open
             int ran = 0;
             bool first = true;
@@ -302,6 +304,12 @@ private:
                 }
                 if (!got) break;
                 if (first) {
+                    // pinned per render (ex is only read while a claimed task holds the region open)
+                    if (big != myBig || ex->id != myExec) {
+                        pinThread(tid, big);
+                        myBig = big;
+                        myExec = ex->id;
+                    }
                     ex->niceSeen.store(niceOf(tid), std::memory_order_relaxed);
                     markCpu(*ex);
                     first = false;
@@ -3875,6 +3883,7 @@ std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, c
         }
     });
     st.upMs = msSince(tc);
+    st.cpuMask |= ex.cpus.load();  // B33.4: the matte, fill and composite regions too
     st.maxRadius *= static_cast<float>(q);
     st.capRadius *= static_cast<float>(q);
     st.totalMs = msSince(t0);
@@ -4027,7 +4036,9 @@ std::uint64_t bokehPinCallerSpareTop(bool spare) {
     const cpu_set_t& all = allowedSet();
     cpu_set_t s = all;
     const cpu_set_t* b = bigSet();
-    if (spare && b != nullptr) {
+    if (spare && bigSetSpare() != nullptr) {
+        s = *bigSetSpare();  // B33.4: the big cores less the top one ([4, 5, 6] on the baseline device), not the little ones too
+    } else if (spare && b != nullptr) {
         int top = -1;
         for (int c = 0; c < 64; ++c)
             if (CPU_ISSET(c, b)) top = c;
