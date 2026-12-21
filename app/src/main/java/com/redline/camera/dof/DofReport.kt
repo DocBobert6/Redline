@@ -62,7 +62,14 @@ data class DofShot(
     val personCheck: String? = null,
     /** B33.2: the matte composite's render scale (1, or 2 at half resolution) and the big cores left to the camera. */
     val renderScale: Int? = null,
-    val spareCores: Int? = null
+    val spareCores: Int? = null,
+    /**
+     * B33.3: what [confidence] was based on: "segmentation" (a person passed [DofMath.personCheck]: the B31.1 analysis) or
+     * the object terms ([DofMath.objectConfidence]: separation of the focus region from the background, range, edges).
+     */
+    val confidenceBasis: String? = null,
+    /** B33.3: the focus guard: detail the focus region kept (blurred / sharp; null when not judged). */
+    val focusGuardRatio: Double? = null
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "base" to base,
@@ -108,7 +115,9 @@ data class DofShot(
         "close_mismatch_d" to closeMismatchDiopters?.let { r3(it) },
         "person_check" to personCheck,
         "render_scale" to renderScale,
-        "spare_cores" to spareCores
+        "spare_cores" to spareCores,
+        "confidence_basis" to confidenceBasis,
+        "focus_guard_ratio" to focusGuardRatio?.let { r3(it) }
     )
 }
 

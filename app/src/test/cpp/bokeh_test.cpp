@@ -1087,6 +1087,88 @@ void bench(int reps) {
 
 }  // namespace
 
+// B33.3: the focus guard. A textured close object at the AF point (frame centre) in front of a textured, receding
+// background. With the focus point on the object the guard passes (the object keeps its detail); with the focus plane
+// taken from the background (the device's 148331: the in-focus plane landed on the laptop screen behind the object) the
+// object blurs, and the guard rejects the render with "focus_region_blurred".
+struct GuardShot {
+    redline::BokehStats st;
+    std::string err;
+};
+
+GuardShot guardShot(float fx, float fy, bool textured, int guards, float halfAbove) {
+    const float lo = -14, hi = 1;
+    static const std::vector<float> tt = toneTable(512, lo, hi);
+    const redline::BokehTone t = tone(tt, lo, hi);
+    const int w = 900, h = 600, dw = 168, dh = 112;
+    const auto inside = [&](double x, double y) { return std::fabs(x - 0.5 * w) < 0.17 * w && std::fabs(y - 0.5 * h) < 0.3 * h; };
+    std::vector<float> img(static_cast<std::size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float* o = &img[(static_cast<std::size_t>(y) * w + x) * 3];
+            if (inside(x + 0.5, y + 0.5)) {
+                const float v = textured ? ((x / 3 + y / 5) % 2 == 0 ? 0.55f : 0.15f) : 0.3f;  // printed text / a plain cap
+                o[0] = 0.5f * v, o[1] = 0.6f * v, o[2] = v;
+            } else {
+                const float v = static_cast<float>(0.55 + 0.25 * std::sin(x * 0.31) * std::cos(y * 0.23));
+                o[0] = o[1] = o[2] = v;
+            }
+        }
+    std::vector<float> depth(static_cast<std::size_t>(dw) * dh);
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x) {
+            const double X = (x + 0.5) * w / dw, Y = (y + 0.5) * h / dh;
+            depth[static_cast<std::size_t>(y) * dw + x] = static_cast<float>(inside(X, Y) ? 0.85 : 0.2 + 0.3 * Y / h);
+        }
+    redline::BokehDepth d;
+    d.depth = depth.data();
+    d.width = dw;
+    d.height = dh;
+    d.confidence = 1.0f;
+    redline::BokehParams p;
+    p.focalMm = 35;
+    p.aperture = 2.8f;
+    p.focusM = 0.19f;
+    p.focusX = fx;
+    p.focusY = fy;
+    p.phoneN = 13.1f;
+    p.focusBandD = 0.322f;
+    p.workMax = 320;
+    p.threads = 2;
+    p.matte = true;
+    p.halfAbove = halfAbove;
+    p.guardCount = guards;
+    p.guardX[0] = 0.5f;  // the AF region (no tap: the frame centre)
+    p.guardY[0] = 0.5f;
+    p.guardX[1] = fx;  // the focus point the bokeh sampled
+    p.guardY[1] = fy;
+    GuardShot r;
+    std::vector<float> out = img;
+    r.err = redline::bokehRenderFloat(out.data(), w, h, static_cast<std::size_t>(w) * 3, t, d, p, r.st);
+    return r;
+}
+
+void testFocusGuard() {
+    const GuardShot good = guardShot(0.5f, 0.5f, true, 2, 24);
+    std::printf("focus guard, plane on the object: applied %d, ratio %.3f, reason '%s'\n", good.st.applied ? 1 : 0,
+                static_cast<double>(good.st.focusRatio), good.st.reason.c_str());
+    check(good.err.empty() && good.st.applied && !good.st.focusGuarded, "focus guard: a correct render passes");
+    check(good.st.focusRatio > 0.95f, "focus guard: the object at the AF point keeps its detail");
+    for (float half : {0.0f, 24.0f}) {
+        const GuardShot bad = guardShot(0.9f, 0.85f, true, 2, half);
+        std::printf("focus guard, plane on the background (half above %.0f): applied %d, ratio %.3f, reason '%s'\n",
+                    static_cast<double>(half), bad.st.applied ? 1 : 0, static_cast<double>(bad.st.focusRatio), bad.st.reason.c_str());
+        check(bad.err.empty() && !bad.st.applied && bad.st.focusGuarded, "focus guard: a render that blurs the AF region is rejected");
+        check(bad.st.focusRatio >= 0.0f && bad.st.focusRatio < 0.85f, "focus guard: the ratio shows the lost detail");
+        check(bad.st.reason.rfind("focus_region_blurred (ratio ", 0) == 0, "focus guard: the skip reason names it");
+    }
+    const GuardShot off = guardShot(0.9f, 0.85f, true, 0, 24);
+    check(off.err.empty() && off.st.applied && off.st.focusRatio < 0.0f, "focus guard: off when no windows are given");
+    const GuardShot flat = guardShot(0.9f, 0.85f, false, 1, 24);
+    std::printf("focus guard, featureless AF region: applied %d, ratio %.3f\n", flat.st.applied ? 1 : 0, static_cast<double>(flat.st.focusRatio));
+    check(flat.st.applied && flat.st.focusRatio < 0.0f, "focus guard: a featureless window is not judged");
+}
+
 int main(int argc, char** argv) {
     const bool quick = argc > 1 && std::string(argv[1]) == "quick";
     if (argc > 1 && std::string(argv[1]) == "bench") {
@@ -1102,6 +1184,7 @@ int main(int argc, char** argv) {
     testForegroundSpread();
     testNoHalo();
     testCloseMatte();
+    testFocusGuard();
     if (!quick) {
         timing(4000, 2667);
         timing(3000, 2000);

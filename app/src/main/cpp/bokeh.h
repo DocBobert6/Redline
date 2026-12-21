@@ -82,6 +82,15 @@ struct BokehParams {
     // B33.2: with bigCores, leave this many of the big cores (the highest-numbered: the fastest cluster on the baseline
     // device) to the camera; ignored when fewer than two big cores would remain.
     int spareBigCores = 0;
+    // B33.3: the focus guard. After the render, the detail (mean squared luma gradient) in each guard window (centre
+    // guardX/Y[i], 0..1 of the still, half side guardHalf of the frame diagonal) is compared with the sharp still's; when
+    // any window kept less than 1 - guardMaxLoss of it, the render is reported not applied (reason "focus_region_blurred
+    // (ratio r)"). The buffer then holds the rejected render: the caller keeps its sharp copy. Windows with too little
+    // detail in the sharp still (featureless) are not judged. guardCount 0: off.
+    int guardCount = 0;
+    float guardX[2] = {0.5f, 0.5f}, guardY[2] = {0.5f, 0.5f};
+    float guardHalf = 0.04f;
+    float guardMaxLoss = 0.15f;
 };
 
 struct BokehStats {
@@ -108,6 +117,10 @@ struct BokehStats {
     // up-sample + composite (ms); rows the matte's guided filter covered; cores left to the camera.
     int renderScale = 1, matteRows = 0, spareCores = 0;
     double downMs = 0, matteMs = 0, upMs = 0;
+    // B33.3: the focus guard: the lowest blurred / sharp detail ratio over the judged windows (-1: none judged), and
+    // whether it rejected the render.
+    float focusRatio = -1.0f;
+    bool focusGuarded = false;
 };
 
 /** In place on RGBA8 (alpha kept). Empty string = success (applied or gated; see stats), else an error. */
@@ -120,6 +133,25 @@ std::string bokehRenderFloat(float* rgb, int width, int height, std::size_t stri
 
 // ---- the model, exposed for the host tests
 /** Thin-lens blur disc diameter in mm on the full-frame sensor (dM <= 0: infinity). */
+/**
+ * B33.3: detail of a window of an encoded still for the focus guard: the mean squared luma gradient (central
+ * differences, luma 0..255) over [x0, x1) x [y0, y1), clamped to the frame. rgba (stride bytes) or rgb floats (stride floats).
+ */
+double bokehWindowDetail(const std::uint8_t* rgba, const float* rgb, std::size_t stride, int w, int h, int x0, int y0, int x1, int y1);
+
+/** B33.3: the guard window of (fx, fy) (0..1) with half side half x the diagonal, clamped: x0, y0, x1, y1. */
+void bokehGuardWindow(int w, int h, float fx, float fy, float half, int& x0, int& y0, int& x1, int& y1);
+
+/** B33.3: below this sharp-still detail a guard window is featureless and not judged. */
+constexpr double kGuardMinDetail = 4.0;
+
+/**
+ * B33.3: pins the calling thread to every allowed CPU but the highest-numbered big core (spare true; the fastest cluster
+ * on the baseline device, left to the camera while the viewfinder shows), or back to every allowed CPU (false). Threads
+ * the caller spawns afterwards inherit the mask. Returns the pinned set as a bit mask (0: not pinned / not Linux).
+ */
+std::uint64_t bokehPinCallerSpareTop(bool spare);
+
 double bokehCocMm(double focalMm, double n, double focusM, double dM);
 /** Share of the full-frame disc added after the phone's own blur: sqrt(max(0, 1 - (n / phoneN)^2)). */
 double bokehPhoneFactor(double n, double phoneN);

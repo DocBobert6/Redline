@@ -163,7 +163,11 @@ class PreviewPhaseMeter(val targetFps: Int, private val windowNs: Long = 1_000_0
 }
 
 /** B33: the "preview_phases" section of the viewfinder report, and the B33 gate (fps >= 29.5 while saving). */
-data class PreviewPhases(val phases: Map<PreviewPhase, PhaseFrames>) {
+data class PreviewPhases(
+    val phases: Map<PreviewPhase, PhaseFrames>,
+    /** B33.3: the CPUs the RAW render lane was pinned to (the top big core left to the camera with the viewfinder up). */
+    val renderCpus: List<Int>? = null
+) {
     /** The lowest fps reading in the saving phases (capture, render, DOF); null without a reading. */
     val savingFpsMin: Double?
         get() = SAVING.mapNotNull { phases[it]?.fpsMin }.minOrNull()
@@ -178,12 +182,13 @@ data class PreviewPhases(val phases: Map<PreviewPhase, PhaseFrames>) {
      */
     fun withGlGaps(glGaps: IntArray?): PreviewPhases {
         if (glGaps == null || glGaps.size < PreviewPhase.entries.size) return this
-        return PreviewPhases(phases.mapValues { (p, f) -> f.copy(displayDropped = maxOf(0, glGaps[p.ordinal] - f.dropped)) })
+        return copy(phases = phases.mapValues { (p, f) -> f.copy(displayDropped = maxOf(0, glGaps[p.ordinal] - f.dropped)) })
     }
 
     fun toMap(): Map<String, Any?> {
         val out = linkedMapOf<String, Any?>()
         for (p in PreviewPhase.entries) out[p.key] = phases[p]?.toMap()
+        out["render_cpus"] = renderCpus
         out["saving_fps_min"] = savingFpsMin?.let { Math.round(it * 100.0) / 100.0 }
         out["saving_dropped"] = savingDropped
         out["gate"] = linkedMapOf("saving_fps_min_ge_29_5" to gatePassed)

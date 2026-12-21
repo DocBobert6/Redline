@@ -383,7 +383,13 @@ class ViewfinderController(
     private val renderLane = GovernedLane("redline-render", { budget(renderThreads) }) { b, _ ->
         // B33: the limit also holds the preview's reserved core while the viewfinder shows ([WorkerGovernor.reserveForPreview]).
         colourPipeline?.threadLimit = if (b.loaded || b.threads < renderThreads) b.threads else null
+        // B33.3: with the viewfinder up the render (this thread and the native threads it starts) leaves the top big core
+        // to the camera, as the DOF bokeh does (12:33 run: 4 camera drops in the render phase, none in the DOF phase)
+        renderCpus = RedlineNative.pinCallerSpareTop(viewfinderActive).takeIf { it.isNotEmpty() }
     }
+
+    /** B33.3: the CPUs the last render ran on (null: not pinned), reported with the render phase. */
+    @Volatile private var renderCpus: List<Int>? = null
 
     /** B23b.1: under load the store lane (JPEG encode, EXIF, MediaStore) runs [WorkerGovernor.STORE_NICE_STEP] nicer. */
     private val storeLane = GovernedLane("redline-store", { budget(1) }, WorkerGovernor::storeNice)
@@ -2049,7 +2055,7 @@ class ViewfinderController(
                 listener.onPreviewFps(rate, warm)
                 listener.onFrameStats(frameStats.intervals, frameStats.dropped, frameStats.worstNs / 1e6)
                 if (warm) listener.onPreviewLoad(loadMeter.reading())
-                if (warm) listener.onPreviewPhases(phaseMeter.snapshot())
+                if (warm) listener.onPreviewPhases(phaseMeter.snapshot().copy(renderCpus = renderCpus))
                 listener.onPreviewValues(ResultValues.of(result))
             }
         }

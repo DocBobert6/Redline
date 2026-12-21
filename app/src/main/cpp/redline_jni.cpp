@@ -2,6 +2,7 @@
 #include <android/bitmap.h>
 #include <jni.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -971,8 +972,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
 // onPerson, ca, mapMs, levelsMs, bandsMs, totalMs, peak MB; B31.1 (36 floats): stage ms (guide, guided filter,
 // upsample + masks, tone invert, occluded fill, linearise, fill, gather, composite, tone re-apply, gain map, write
 // back), threads, worker nice, CPU mask (24 bits), big cores available, front, caller nice, regions, 0; B33.2 (42): render
-// scale, down-sample / matte / up-sample ms, matte rows, big cores spared. lens (13): ..., focus band, matte, halfAbove,
-// spare big cores. nice: the
+// scale, down-sample / matte / up-sample ms, matte rows, big cores spared; B33.3 (44): focus guard ratio, guarded. lens (13):
+// ..., focus band, matte, halfAbove, spare big cores; B33.3 (20): guard count, guard x0, y0, x1, y1, half side, max loss. nice: the
 // worker pool's nice (-1000: the caller's); bigCores: pin to the cores above the little cluster. Returns null when
 // rendered, "skip: <reason>" when gated (the still untouched), else the error.
 extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_RedlineNative_nativeBokehRender(
@@ -988,7 +989,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     if (gain != nullptr && (gainW < 1 || gainH < 1 || gn.size() < gainW * gainH)) return env->NewStringUTF("gain map mis-sized");
     if (gainOut != nullptr && (gain == nullptr || env->GetArrayLength(gainOut) < gainW * gainH)) return env->NewStringUTF("gain out mis-sized");
     std::vector<float> gOut(gainOut != nullptr ? static_cast<std::size_t>(gainW) * static_cast<std::size_t>(gainH) : 0);
-    if (stats == nullptr || env->GetArrayLength(stats) < 42) return env->NewStringUTF("stats needs 42 floats");
+    if (stats == nullptr || env->GetArrayLength(stats) < 44) return env->NewStringUTF("stats needs 44 floats");
     AndroidBitmapInfo info{};
     if (bitmap == nullptr || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
         info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
@@ -1010,6 +1011,16 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
         p.matte = l[10] > 0.5f;
         p.halfAbove = l[11];
         p.spareBigCores = static_cast<int>(l[12]);
+    }
+    if (ln.size() >= 20) {
+        // B33.3: the focus guard: window count (0..2), two centres (0..1), half side (of the diagonal), max detail loss
+        p.guardCount = std::min(std::max(static_cast<int>(l[13]), 0), 2);
+        p.guardX[0] = l[14];
+        p.guardY[0] = l[15];
+        p.guardX[1] = l[16];
+        p.guardY[1] = l[17];
+        p.guardHalf = l[18];
+        p.guardMaxLoss = l[19];
     }
     p.workMax = workMax > 0 ? workMax : p.workMax;
     p.threads = threads;
@@ -1045,7 +1056,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     AndroidBitmap_unlockPixels(env, bitmap);
     if (!err.empty()) return env->NewStringUTF(err.c_str());
     if (gainOut != nullptr && st.applied) env->SetFloatArrayRegion(gainOut, 0, static_cast<jsize>(gOut.size()), gOut.data());
-    const jfloat v[42] = {st.applied ? 1.0f : 0.0f, st.maxRadius, st.capRadius, st.rFocus, st.rBg, st.scale, st.phoneFactor,
+    const jfloat v[44] = {st.applied ? 1.0f : 0.0f, st.maxRadius, st.capRadius, st.rFocus, st.rBg, st.scale, st.phoneFactor,
                           static_cast<jfloat>(st.kmax), static_cast<jfloat>(st.layers), st.onPerson ? 1.0f : 0.0f, st.ca ? 1.0f : 0.0f,
                           static_cast<jfloat>(st.mapMs), static_cast<jfloat>(st.levelsMs), static_cast<jfloat>(st.bandsMs),
                           static_cast<jfloat>(st.totalMs), static_cast<jfloat>(st.peakBytes / 1e6),
@@ -1059,8 +1070,16 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
                           static_cast<jfloat>(st.callerNice), static_cast<jfloat>(st.regions), 0.0f,
                           // B33.2: render scale, down-sample, matte, up-sample + composite (ms), matte rows, cores spared
                           static_cast<jfloat>(st.renderScale), static_cast<jfloat>(st.downMs), static_cast<jfloat>(st.matteMs),
-                          static_cast<jfloat>(st.upMs), static_cast<jfloat>(st.matteRows), static_cast<jfloat>(st.spareCores)};
-    env->SetFloatArrayRegion(stats, 0, 42, v);
+                          static_cast<jfloat>(st.upMs), static_cast<jfloat>(st.matteRows), static_cast<jfloat>(st.spareCores),
+                          // B33.3: the focus guard's detail ratio (-1: not judged) and whether it rejected the render
+                          st.focusRatio, st.focusGuarded ? 1.0f : 0.0f};
+    env->SetFloatArrayRegion(stats, 0, 44, v);
     if (!st.applied) return env->NewStringUTF(("skip: " + st.reason).c_str());
     return nullptr;
+}
+
+// B33.3: pins the calling thread (and the threads it spawns afterwards) to every allowed CPU but the highest-numbered big
+// core (spare), or back to every allowed CPU. Returns the CPU set as a bit mask (0: not pinned).
+extern "C" JNIEXPORT jlong JNICALL Java_com_redline_camera_nativebridge_RedlineNative_nativePinCallerSpareTop(JNIEnv*, jclass, jboolean spare) {
+    return static_cast<jlong>(redline::bokehPinCallerSpareTop(spare == JNI_TRUE));
 }

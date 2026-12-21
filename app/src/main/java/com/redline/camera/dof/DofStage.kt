@@ -443,7 +443,10 @@ class DofStage(context: Context, val depth: DepthService) {
         internal val close: DofMath.CloseRange? = null,
         /** B33.2: the segmenter mask when it passed [DofMath.personCheck], else null (the non-person path). */
         internal val personMask: FloatArray? = null,
-        internal val personCheck: String? = null
+        internal val personCheck: String? = null,
+        /** B33.3: the confidence the gates used (the B31.1 analysis for a person, else [DofMath.objectConfidence]) and its basis. */
+        internal val confidence: Float = 0f,
+        internal val confidenceBasis: String? = null
     )
 
     private fun skipOutcome(
@@ -491,14 +494,8 @@ class DofStage(context: Context, val depth: DepthService) {
         try {
             val sync = depth.runSync(r.still, r.rotation, r.base, r.nice, syncTimeoutMs)
             val maps = sync.maps ?: return skip(sync.skip ?: DofReport.SKIP_DEPTH_FAILED, open = true)
-            val withDepth: (DofShot) -> DofShot = {
-                it.copy(confidence = maps.confidence.toDouble(), depthMs = maps.depthMs, delegate = maps.delegate)
-            }
-            if (!maps.usable) {
-                return skip("low confidence (%.2f < 0.35)".format(maps.confidence), handled = true, open = true, extra = withDepth)
-            }
-            // B33.2: the mask only when its region is a plausible person
-            val pc = DofMath.personCheck(maps.mask, maps.width, maps.height, r.focus, r.focalMm)
+            // B33.2: the mask only when its region is a plausible person (B33.3: no face detection yet, so no faces)
+            val pc = DofMath.personCheck(maps.mask, maps.width, maps.height, r.focus, r.focalMm, r.rotation, faces = null)
             val mask = if (pc.person) maps.mask else null
             val choice = DofMath.chooseFocus(
                 r.tap,
@@ -513,6 +510,35 @@ class DofStage(context: Context, val depth: DepthService) {
             val point = choice.point
             val fx = choice.x
             val fy = choice.y
+            // B33.3: a person keeps the B31.1 confidence (segmentation + depth); anything else is judged on the depth map
+            // alone around the focus point (the B31.1 person term came from whatever the segmenter marked: 0.00 on objects)
+            val obj = if (pc.person) {
+                null
+            } else {
+                DofMath.objectConfidence(
+                    maps.depth,
+                    maps.width,
+                    maps.height,
+                    fx,
+                    fy,
+                    maps.rangeScore.toDouble(),
+                    maps.edgeScore.toDouble()
+                )
+            }
+            val conf = obj?.confidence?.toFloat() ?: maps.confidence
+            val basis = obj?.basis ?: BASIS_SEGMENTATION
+            val withDepth: (DofShot) -> DofShot = {
+                it.copy(
+                    confidence = conf.toDouble(),
+                    depthMs = maps.depthMs,
+                    delegate = maps.delegate,
+                    confidenceBasis = basis,
+                    personCheck = pc.reason
+                )
+            }
+            if (!(conf >= USABLE_CONFIDENCE)) {
+                return skip("low confidence (%.2f < 0.35)".format(conf), handled = true, open = true, extra = withDepth)
+            }
             // B33.1: close range: the in-focus band, and a non-person subject saved sharp when its depth is not reliable
             val close = DofMath.closeRange(
                 maps.depth,
@@ -522,7 +548,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 fx,
                 fy,
                 r.focus,
-                maps.confidence.toDouble(),
+                conf.toDouble(),
                 DofMath.afToleranceDiopters(r.focalMm, phoneN)
             )
             val withClose: (DofShot) -> DofShot = {
@@ -538,7 +564,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 )
             }
             close.skip?.let { return skip(it, handled = true, open = true, extra = withClose) }
-            return Prepared(null, true, n, t0, maps, choice, close, mask, pc.reason)
+            return Prepared(null, true, n, t0, maps, choice, close, mask, pc.reason, conf, basis)
         } catch (t: Throwable) {
             Log.w(TAG, "DOF depth failed; saving sharp", t)
             return skip("${DofReport.SKIP_ERROR}: ${t.javaClass.simpleName}: ${t.message}", handled = true, open = true)
@@ -575,7 +601,11 @@ class DofStage(context: Context, val depth: DepthService) {
                 phoneEquivalentAperture = phoneN.toFloat(),
                 focusBandDiopters = close.bandDiopters.toFloat(),
                 matte = true,
-                halfAbovePx = HALF_RES_ABOVE_PX
+                halfAbovePx = HALF_RES_ABOVE_PX,
+                // B33.3: the subject the camera focused on must never come out blurred
+                guardPoints = DofMath.guardPoints(choice),
+                guardHalfDiag = GUARD_HALF_DIAG.toFloat(),
+                guardMaxLoss = GUARD_MAX_LOSS.toFloat()
             )
             val gain = gainIn(r.hdr)
             val gainOut = gain?.let { FloatArray(it.values.size) }
@@ -590,7 +620,7 @@ class DofStage(context: Context, val depth: DepthService) {
                 gainH = gain?.h ?: 0,
                 gainOut = gainOut
             )
-            val bd = RedlineNative.BokehDepth(maps.depth, p.personMask, maps.confidenceMap, maps.width, maps.height, maps.confidence)
+            val bd = RedlineNative.BokehDepth(maps.depth, p.personMask, maps.confidenceMap, maps.width, maps.height, p.confidence)
             val b0 = SystemClock.elapsedRealtime()
             val res = withNice(r.nice) {
                 RedlineNative.bokehRender(
@@ -634,25 +664,27 @@ class DofStage(context: Context, val depth: DepthService) {
                 personGapDiag = choice.personGapDiag,
                 snapCheck = choice.snapCheck,
                 phoneEquivalentAperture = phoneN,
-                confidence = maps.confidence.toDouble(),
+                confidence = p.confidence.toDouble(),
                 depthMs = maps.depthMs,
                 bokehMs = bokehMs,
                 stageMs = SystemClock.elapsedRealtime() - t0,
-                maxRadiusPx = if (res.applied) res.maxRadiusPx.toDouble() else null,
+                maxRadiusPx = if (res.applied || res.focusGuarded) res.maxRadiusPx.toDouble() else null,
                 threads = r.threads,
                 nice = r.nice,
                 sharpCopy = copy != null,
                 gainMap = gainNote,
                 delegate = maps.delegate,
-                stagesMs = if (res.applied) res.stagesMs.mapValues { Math.round(it.value) } else null,
-                cpus = res.cpus.takeIf { res.applied },
+                stagesMs = if (res.applied || res.focusGuarded) res.stagesMs.mapValues { Math.round(it.value) } else null,
+                cpus = res.cpus.takeIf { res.applied || res.focusGuarded },
                 workerNice = res.workerNice.takeIf { res.applied },
                 bigCores = res.bigCoresAvailable && r.bigCores,
                 focusBandDiopters = close.bandDiopters,
                 closeMismatchDiopters = close.mismatchDiopters,
                 personCheck = p.personCheck,
-                renderScale = if (res.applied) res.renderScale else null,
-                spareCores = if (res.applied) res.spareCores else null
+                renderScale = if (res.applied || res.focusGuarded) res.renderScale else null,
+                spareCores = if (res.applied || res.focusGuarded) res.spareCores else null,
+                confidenceBasis = p.confidenceBasis,
+                focusGuardRatio = res.focusDetailRatio?.toDouble()
             )
             return Outcome(shot, hdr, depthHandled = true, windowOpen = true)
         } catch (t: Throwable) {
@@ -855,6 +887,16 @@ class DofStage(context: Context, val depth: DepthService) {
 
         /** B33.2: big cores (the highest-numbered) the bokeh leaves to the camera while the viewfinder shows. */
         const val VF_SPARE_BIG_CORES = 1
+
+        /** B33.3: the depth confidence the bokeh needs (native kBokehUsable / kDepthUsable). */
+        const val USABLE_CONFIDENCE = 0.35f
+
+        /** B33.3: [DofShot.confidenceBasis] for a person (the B31.1 analysis). */
+        const val BASIS_SEGMENTATION = "segmentation"
+
+        /** B33.3: the focus guard's window (half side, share of the diagonal) and the detail it may lose (else saved sharp). */
+        const val GUARD_HALF_DIAG = 0.04
+        const val GUARD_MAX_LOSS = 0.15
 
         /**
          * B33.2: the bokeh renders the blur at half resolution (full-res matte for the in-focus edge) when the background's
