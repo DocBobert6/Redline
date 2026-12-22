@@ -832,10 +832,12 @@ struct Still {
 // foreground blur, while the guard window at the focus point passed); beyond it the radius returns to the depth map's
 // over kSubjectTaper tolerances (continuous, monotone), so a surface the subject stands on has no sharp line.
 constexpr double kSubjectSpread = 0.22;
-constexpr double kSubjectTaper = 2.0;
+constexpr double kSubjectTaper = 2.0;     // nearer (a surface the subject stands on, in front of it)
+constexpr double kSubjectTaperFar = 0.5;  // farther: short, so the background just behind keeps its blur
 // a step between neighbouring working cells above this share of the (smaller) tolerance per depth cell is a silhouette:
 // the region does not grow across it
 constexpr double kSubjectStep = 0.25;
+constexpr double kSubjectMinHeight = 0.3;  // the shortest subject (share of the frame height) its whole spread may span
 
 // B33.5: the whole subject in focus (objects on the matte path). The region connected to the focus point through cells
 // without a depth jump (|step| <= stepT per working cell) and with |radius| under (1 + taper) x its side's tolerance is
@@ -861,7 +863,32 @@ void subjectFocus(std::vector<float>& map, int ww, int hh, const BokehParams& p,
     const double cpd = std::max(1.0, std::max(static_cast<double>(ww) / std::max(depthW, 1), static_cast<double>(hh) / std::max(depthH, 1)));
     const float stepT = static_cast<float>(std::max(0.75, kSubjectStep * std::min(tolN, tolF) / cpd));
     const auto tolOf = [&](float r) { return r < 0.0f ? tolN : tolF; };
-    const auto reach = [&](float r) { return std::fabs(r) < (1.0 + kSubjectTaper) * tolOf(r); };
+    const auto taperOf = [&](float r) { return r < 0.0f ? kSubjectTaper : kSubjectTaperFar; };
+    const auto reach = [&](float r) { return std::fabs(r) < (1.0 + taperOf(r)) * tolOf(r); };
+    // a cell on a depth edge (the soft ramp of a silhouette: its central difference over one depth cell above the step
+    // limit) is taken when within the tolerance but not grown through and not tapered, so the region never spreads
+    // into the background's side of a silhouette
+    const int kc = std::max(1, static_cast<int>(std::lround(cpd)));
+    const auto onEdge = [&](int x, int y) {
+        const float* m = map.data();
+        const auto at = [&](int xx, int yy) {
+            return m[static_cast<std::size_t>(std::min(std::max(yy, 0), hh - 1)) * ww + std::min(std::max(xx, 0), ww - 1)];
+        };
+        const float g = std::max(std::fabs(at(x + kc, y) - at(x - kc, y)), std::fabs(at(x, y + kc) - at(x, y - kc))) * 0.5f;
+        return g > stepT * static_cast<float>(kc);
+    };
+    // a cell whose radius slopes faster than the subject's own error could (its whole spread, tolN + tolF, over
+    // kSubjectMinHeight of the frame) is a surface receding from the camera (the counter in front of / behind the
+    // object): not the subject, so it keeps its own radius and the region does not grow through it
+    const float gMax = static_cast<float>((tolN + tolF) / (kSubjectMinHeight * hh));
+    const auto surface = [&](int x, int y) {
+        const float* m = map.data();
+        const auto at = [&](int xx, int yy) {
+            return m[static_cast<std::size_t>(std::min(std::max(yy, 0), hh - 1)) * ww + std::min(std::max(xx, 0), ww - 1)];
+        };
+        const float g = std::max(std::fabs(at(x + kc, y) - at(x - kc, y)), std::fabs(at(x, y + kc) - at(x, y - kc))) / (2.0f * kc);
+        return g > gMax;
+    };
     // the seed: the focus point's cell, else the sharpest cell within one depth cell of it
     int sx = std::min(std::max(static_cast<int>(p.focusX * ww), 0), ww - 1), sy = std::min(std::max(static_cast<int>(p.focusY * hh), 0), hh - 1);
     {
@@ -894,15 +921,24 @@ void subjectFocus(std::vector<float>& map, int ww, int hh, const BokehParams& p,
             if (j < 0 || in[static_cast<std::size_t>(j)] != 0) continue;
             const float rn = map[static_cast<std::size_t>(j)];
             if (std::fabs(rn - r) > stepT || !reach(rn)) continue;
+            if (surface(j % ww, j / ww)) {
+                in[static_cast<std::size_t>(j)] = 2;
+                continue;
+            }
+            if (onEdge(j % ww, j / ww)) {
+                in[static_cast<std::size_t>(j)] = std::fabs(rn) <= tolOf(rn) ? 3 : 2;  // taken (3) or left as it is (2)
+                continue;
+            }
             in[static_cast<std::size_t>(j)] = 1;
             q.push_back(j);
         }
     }
     int cells = 0, lowered = 0;
-    const double slope = (1.0 + kSubjectTaper) / kSubjectTaper;
+    for (std::size_t i = 0; i < in.size(); ++i)
+        if (in[i] == 3) q.push_back(static_cast<int>(i));
     for (int i : q) {
         float& r = map[static_cast<std::size_t>(i)];
-        const double a = std::fabs(r), tol = tolOf(r);
+        const double a = std::fabs(r), tol = tolOf(r), slope = (1.0 + taperOf(r)) / taperOf(r);
         double na;
         if (a <= tol) {
             na = 0.0;
@@ -3778,16 +3814,38 @@ void guidedMatte(int w, int h, int q, int fw, SharpAt sharpAt, std::vector<float
 // alpha 0; band px below the core not connected to the background outside the band or the frame border (holes, up to
 // maxHole render px each) get alpha 1.
 constexpr float kCoreAlpha = 0.25f;
-void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, const BokehParams& p, BokehStats& st, float* alpha, int maxHole) {
+void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, const BokehParams& p, BokehStats& st, float* alpha, int maxHole,
+                    Exec& ex) {
     const std::size_t nr = static_cast<std::size_t>(wr) * hr;
-    std::vector<float> am(nr, 0.0f);
-    for (int y = 0; y < h; ++y) {
-        const std::size_t ry = static_cast<std::size_t>(std::min(y / q, hr - 1)) * wr;
-        for (int x = 0; x < w; ++x) {
-            float& v = am[ry + std::min(x / q, wr - 1)];
-            v = std::max(v, alpha[static_cast<std::size_t>(y) * w + x]);
-        }
+    // each render row's span holding band cells (one cell either side): the only place read or written at full res
+    std::vector<int> xLo(static_cast<std::size_t>(hr), wr), xHi(static_cast<std::size_t>(hr), -1);
+    for (int yr = 0; yr < hr; ++yr) {
+        const int cy = std::min(yr / band.c, band.gh - 1);
+        int lo = band.gw, hi = -1;
+        for (int cx = 0; cx < band.gw; ++cx)
+            if (band.dist[static_cast<std::size_t>(cy) * band.gw + cx] <= band.D) {
+                lo = std::min(lo, cx);
+                hi = cx;
+            }
+        if (hi < 0) continue;
+        xLo[static_cast<std::size_t>(yr)] = std::max((lo - 1) * band.c, 0);
+        xHi[static_cast<std::size_t>(yr)] = std::min((hi + 2) * band.c, wr) - 1;
     }
+    std::vector<float> am(nr, 0.0f);
+    parallelRows(hr, ex, [&](int a, int b) {
+        for (int yr = a; yr < b; ++yr) {
+            if (xHi[static_cast<std::size_t>(yr)] < 0) continue;
+            const int x0 = xLo[static_cast<std::size_t>(yr)] * q, x1 = std::min((xHi[static_cast<std::size_t>(yr)] + 1) * q, w);
+            for (int y = yr * q; y < std::min(yr * q + q, h); ++y) {
+                float* row = am.data() + static_cast<std::size_t>(yr) * wr;
+                const float* al = alpha + static_cast<std::size_t>(y) * w;
+                for (int x = x0; x < x1; ++x) {
+                    float& v = row[std::min(x / q, wr - 1)];
+                    v = std::max(v, al[x]);
+                }
+            }
+        }
+    });
     // 0 unvisited, 1 core, 2 kept core, 3 faint/bg, 4 bg reached
     std::vector<unsigned char> m(nr);
     for (std::size_t i = 0; i < nr; ++i) m[i] = am[i] >= kCoreAlpha ? 1 : 3;
@@ -3799,11 +3857,25 @@ void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, 
         qu.push_back(static_cast<int>(i));
     };
     const int fx = std::min(std::max(static_cast<int>(p.focusX * wr), 0), wr - 1), fy = std::min(std::max(static_cast<int>(p.focusY * hr), 0), hr - 1);
+    // the band per render px, and whether a px outside it touches it (only those seed the floods: the floods then stay
+    // in the band, where the decisions are)
+    std::vector<unsigned char> inB(nr, 0);
+    for (int y = 0; y < hr; ++y)
+        for (int x = 0; x < wr; ++x) inB[static_cast<std::size_t>(y) * wr + x] = band.in(x, y) ? 1 : 0;
+    const auto touchesBand = [&](int x, int y) {
+        const std::size_t i = static_cast<std::size_t>(y) * wr + x;
+        return inB[i] != 0 || (x > 0 && inB[i - 1] != 0) || (x + 1 < wr && inB[i + 1] != 0) || (y > 0 && inB[i - wr] != 0) || (y + 1 < hr && inB[i + wr] != 0);
+    };
     for (int y = 0; y < hr; ++y)
         for (int x = 0; x < wr; ++x) {
             const std::size_t i = static_cast<std::size_t>(y) * wr + x;
             if (m[i] != 1) continue;
-            bool seed = !band.in(x, y) || (std::abs(x - fx) <= 2 && std::abs(y - fy) <= 2);
+            if (inB[i] == 0) {
+                if (touchesBand(x, y)) push(i, 2);
+                else m[i] = 2;
+                continue;
+            }
+            bool seed = std::abs(x - fx) <= 2 && std::abs(y - fy) <= 2;
             if (!seed && haveSubj) {
                 const int cx = std::min(static_cast<int>(static_cast<long long>(x) * sw / wr), sw - 1), cy = std::min(static_cast<int>(static_cast<long long>(y) * sh / hr), sh - 1);
                 seed = st.subjectMask[static_cast<std::size_t>(cy) * sw + cx] != 0;
@@ -3825,7 +3897,10 @@ void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, 
     for (int y = 0; y < hr; ++y)
         for (int x = 0; x < wr; ++x) {
             const std::size_t i = static_cast<std::size_t>(y) * wr + x;
-            if (m[i] == 3 && (!band.in(x, y) || x == 0 || y == 0 || x == wr - 1 || y == hr - 1)) push(i, 4);
+            if (m[i] == 3 && (inB[i] == 0 || x == 0 || y == 0 || x == wr - 1 || y == hr - 1)) {
+                if (touchesBand(x, y)) push(i, 4);
+                else m[i] = 4;
+            }
         }
     flood(3, 4);
     // holes (3 left): filled when small; fragments (1 left): dropped
@@ -3859,7 +3934,7 @@ void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, 
                 continue;
             }
             // faint px beside no kept core (8-neighbours)
-            if (m[i] == 4 && am[i] > 0.0f && band.in(x, y)) {
+            if (m[i] == 4 && am[i] > 0.0f && inB[i] != 0) {
                 bool near = false;
                 for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, hr - 1) && !near; ++yy)
                     for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, wr - 1); ++xx)
@@ -3870,20 +3945,32 @@ void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, 
                 if (!near) act[i] = 1;
             }
         }
-    for (int y = 0; y < h; ++y) {
-        const std::size_t ry = static_cast<std::size_t>(std::min(y / q, hr - 1)) * wr;
-        for (int x = 0; x < w; ++x) {
-            const unsigned char a = act[ry + std::min(x / q, wr - 1)];
-            float& v = alpha[static_cast<std::size_t>(y) * w + x];
-            if (a == 1 && v > 0.0f) {
-                v = 0.0f;
-                ++frag;
-            } else if (a == 2 && v < 1.0f) {
-                v = 1.0f;
-                ++holes;
-            }
+    std::atomic<int> fragA{0}, holeA{0};
+    parallelRows(hr, ex, [&](int a, int b) {
+        int fr = 0, ho = 0;
+        for (int yr = a; yr < b; ++yr) {
+            const unsigned char* ar = act.data() + static_cast<std::size_t>(yr) * wr;
+            if (xHi[static_cast<std::size_t>(yr)] < 0) continue;
+            const int x0 = xLo[static_cast<std::size_t>(yr)] * q, x1 = std::min((xHi[static_cast<std::size_t>(yr)] + 1) * q, w);
+            for (int y = yr * q; y < std::min(yr * q + q, h); ++y)
+                for (int x = x0; x < x1; ++x) {
+                    const unsigned char k = ar[std::min(x / q, wr - 1)];
+                    if (k == 0) continue;
+                    float& v = alpha[static_cast<std::size_t>(y) * w + x];
+                    if (k == 1 && v > 0.0f) {
+                        v = 0.0f;
+                        ++fr;
+                    } else if (k == 2 && v < 1.0f) {
+                        v = 1.0f;
+                        ++ho;
+                    }
+                }
         }
-    }
+        fragA.fetch_add(fr);
+        holeA.fetch_add(ho);
+    });
+    frag = fragA.load();
+    holes = holeA.load();
     st.fragmentPx = frag;
     st.holePx = holes;
 }
@@ -4056,7 +4143,7 @@ std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, c
         guidedMatte(w, h, q, fw, sharpAt, alpha, rowLo, rowHi, ex, st);
         if (colour) refineFull(w, h, q, sharpPx, ctx, alpha.data(), zone, ex);
         // B33.5: one connected object, its small holes filled, no fragments left in the background
-        if (colour) connectSubject(w, h, q, wr, hr, ctx.band, p, st, alpha.data(), static_cast<int>(ctx.band.D * ctx.band.D));
+        if (colour) connectSubject(w, h, q, wr, hr, ctx.band, p, st, alpha.data(), static_cast<int>(ctx.band.D * ctx.band.D), ex);
         const MatteBand& band = ctx.band;
         // ---- the background fill: the blur's still with the matte's object (alpha > 0, grown 2 px) replaced from the
         // background around it, and the working radius of those cells (within reach of the visible blur) replaced by the
