@@ -124,6 +124,16 @@ struct BokehStats {
     // B33.4: the matte's colour decision (band pixels the depth matte had as background and the colour made object, and
     // the reverse), the render px of the background fill's hole and the working cells whose radius it replaced
     int matteToFg = 0, matteToBg = 0, bgFilledPx = 0, mapFilledCells = 0;
+    // B33.5: the subject (objects on the matte path): the working cells of the connected in-focus region grown from the
+    // focus point (radius 0 now), the cells whose radius the subject rule lowered, the tile guard over the subject (worst
+    // blurred / sharp detail ratio, -1: no tile judged) and the tiles it judged; render px of object fragments the
+    // matte dropped (not connected to the subject) and of holes it filled; tasks that found a thread off its pinned
+    // CPU set and pinned it again.
+    int subjectCells = 0, subjectLowered = 0, subjectTiles = 0, fragmentPx = 0, holePx = 0, cpuRepins = 0;
+    float subjectTileRatio = -1.0f;
+    // B33.5: the subject mask on the working grid (1: in the subject), subjectW x subjectH; empty when not computed
+    std::vector<unsigned char> subjectMask;
+    int subjectW = 0, subjectH = 0;
 };
 
 /** In place on RGBA8 (alpha kept). Empty string = success (applied or gated; see stats), else an error. */

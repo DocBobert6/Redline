@@ -81,6 +81,8 @@ struct Exec {
     std::atomic<std::uint64_t> cpus{0};
     std::atomic<int> niceSeen{kBokehInheritNice};
     std::atomic<int> regions{0};
+    // B33.5: tasks that found their thread off its pinned set (and pinned it again)
+    std::atomic<int> repins{0};
 };
 
 #if defined(__linux__)
@@ -180,11 +182,30 @@ void markCpu(Exec& ex) {
     const int c = sched_getcpu();
     if (c >= 0 && c < 64) ex.cpus.fetch_or(std::uint64_t{1} << c, std::memory_order_relaxed);
 }
+
+// B33.5: before every task, a pinned thread (mode as pinThread) checks the CPU it runs on (sched_getcpu, a vDSO call)
+// and pins itself again when it is off its set, then marks the CPU. alpha.5 still showed cpus [0..6] and
+// [0,1,2,4,5,6,7] on 2 of 6 shots although the workers re-pinned per render (B33.4): the mask was reset during a render
+// (Android rewrites every thread's affinity when the app's cpuset changes, e.g. top-app -> foreground while a photo is
+// written), and a pin set once per render or per thread never noticed.
+void keepPinned(int tid, int mode, Exec& ex) {
+    if (mode >= 1) {
+        const cpu_set_t* want = mode >= 2 ? bigSetSpare() : nullptr;
+        if (want == nullptr) want = bigSet();
+        const int c = sched_getcpu();
+        if (want != nullptr && c >= 0 && c < CPU_SETSIZE && !CPU_ISSET(c, want)) {
+            pinThread(tid, mode);
+            ex.repins.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    markCpu(ex);
+}
 #else
 int threadId() { return 0; }
 int niceOf(int) { return kBokehInheritNice; }
 void pinThread(int, int) {}
 void markCpu(Exec&) {}
+void keepPinned(int, int, Exec&) {}
 #endif
 
 // A persistent pool: the workers live across renders, so the scheduler sees long-running busy threads (and moves them
@@ -206,8 +227,11 @@ public:
         if (tasks <= 0) return;
         const int threads = std::min(std::min(std::max(ex.threads, 1), kMaxThreads), tasks);
         ex.regions.fetch_add(1, std::memory_order_relaxed);
+        // B33.5: the caller is pinned with the workers (CallerPin / renderImpl); keep it there
+        const int callerMode = ex.bigCores ? 1 + std::min(std::max(ex.spare, 0), 1) : 0;
+        const int callerTid = callerMode > 0 ? threadId() : 0;
         if (threads <= 1) {
-            markCpu(ex);
+            keepPinned(callerTid, callerMode, ex);
             for (int i = 0; i < tasks; ++i) fn(i);
             return;
         }
@@ -228,8 +252,8 @@ public:
             claim_.store(static_cast<std::uint64_t>(gen) << 32, std::memory_order_release);
         }
         cv_.notify_all();
-        markCpu(ex);
-        const int mine = work(gen, tasks, fn);
+        keepPinned(callerTid, callerMode, ex);
+        const int mine = work(gen, tasks, fn, callerTid, callerMode, ex);
         if (mine > 0 && done_.fetch_add(mine, std::memory_order_acq_rel) + mine == tasks) return;
         if (mine == 0 && done_.load(std::memory_order_acquire) == tasks) return;
         // the rest is in workers' hands: spin briefly (most tasks end within microseconds of each other), then sleep
@@ -241,7 +265,7 @@ public:
 
 private:
     // Claims and runs tasks of region [gen] until it is drained (or superseded); returns how many it ran.
-    int work(std::uint32_t gen, int tasks, const std::function<void(int)>& fn) {
+    int work(std::uint32_t gen, int tasks, const std::function<void(int)>& fn, int tid, int mode, Exec& ex) {
         int ran = 0;
         for (;;) {
             std::uint64_t v = claim_.load(std::memory_order_acquire);
@@ -252,6 +276,7 @@ private:
                 if (idx >= tasks) return ran;
                 if (claim_.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_acquire)) break;
             }
+            if (ran > 0 && mode > 0) keepPinned(tid, mode, ex);
             fn(idx);
             ++ran;
         }
@@ -311,9 +336,9 @@ private:
                         myExec = ex->id;
                     }
                     ex->niceSeen.store(niceOf(tid), std::memory_order_relaxed);
-                    markCpu(*ex);
                     first = false;
                 }
+                keepPinned(tid, big, *ex);  // B33.5: every task (the mask can be reset mid-render)
                 (*fn)(i);
                 ++ran;
             }
@@ -800,6 +825,99 @@ struct Still {
     }
 };
 
+// ------------------------------------------------------------------------------------------------ B33.5 subject
+
+// B33.5: the subject's own depth spread taken as in focus: +-kSubjectSpread of the focus distance (the depth model's
+// error across one flat object: alpha.5's close shots had the lower third of a flat front face read nearer and given
+// foreground blur, while the guard window at the focus point passed); beyond it the radius returns to the depth map's
+// over kSubjectTaper tolerances (continuous, monotone), so a surface the subject stands on has no sharp line.
+constexpr double kSubjectSpread = 0.22;
+constexpr double kSubjectTaper = 2.0;
+// a step between neighbouring working cells above this share of the (smaller) tolerance per depth cell is a silhouette:
+// the region does not grow across it
+constexpr double kSubjectStep = 0.25;
+
+// B33.5: the whole subject in focus (objects on the matte path). The region connected to the focus point through cells
+// without a depth jump (|step| <= stepT per working cell) and with |radius| under (1 + taper) x its side's tolerance is
+// the subject's surroundings; in it a radius within the tolerance becomes 0 (the subject mask) and one beyond it
+// (|r| - tol) x (1 + taper) / taper, reaching the depth map's own radius at (1 + taper) tol. Regions nearer than the subject
+// but not connected to it (a true foreground object, across a jump) keep their foreground blur. px: render px per
+// diopter of defocus beyond the focus band (the band's ease applied the same way as the map). Writes st.subjectMask.
+void subjectFocus(std::vector<float>& map, int ww, int hh, const BokehParams& p, double ds, double pxPerD, double cap, int depthW,
+                  int depthH, BokehStats& st) {
+    st.subjectMask.assign(static_cast<std::size_t>(ww) * hh, 0);
+    st.subjectW = ww;
+    st.subjectH = hh;
+    const auto radiusOf = [&](double x) {
+        double e = x;
+        if (p.focusBandD > 0.0f) {
+            const double bd = p.focusBandD;
+            e = x <= bd ? 0.0 : (x <= 2.0 * bd ? (x - bd) * (x - bd) / (2.0 * bd) : x - 1.5 * bd);
+        }
+        return std::min(e * pxPerD, cap);
+    };
+    const double tolN = std::max(radiusOf(ds * (1.0 / (1.0 - kSubjectSpread) - 1.0)), 1.0);
+    const double tolF = std::max(radiusOf(ds * (1.0 - 1.0 / (1.0 + kSubjectSpread))), 1.0);
+    const double cpd = std::max(1.0, std::max(static_cast<double>(ww) / std::max(depthW, 1), static_cast<double>(hh) / std::max(depthH, 1)));
+    const float stepT = static_cast<float>(std::max(0.75, kSubjectStep * std::min(tolN, tolF) / cpd));
+    const auto tolOf = [&](float r) { return r < 0.0f ? tolN : tolF; };
+    const auto reach = [&](float r) { return std::fabs(r) < (1.0 + kSubjectTaper) * tolOf(r); };
+    // the seed: the focus point's cell, else the sharpest cell within one depth cell of it
+    int sx = std::min(std::max(static_cast<int>(p.focusX * ww), 0), ww - 1), sy = std::min(std::max(static_cast<int>(p.focusY * hh), 0), hh - 1);
+    {
+        const int k = static_cast<int>(std::ceil(cpd));
+        float best = std::fabs(map[static_cast<std::size_t>(sy) * ww + sx]);
+        const int cx = sx, cy = sy;
+        for (int y = std::max(cy - k, 0); y <= std::min(cy + k, hh - 1); ++y)
+            for (int x = std::max(cx - k, 0); x <= std::min(cx + k, ww - 1); ++x) {
+                const float v = std::fabs(map[static_cast<std::size_t>(y) * ww + x]);
+                if (v < best) {
+                    best = v;
+                    sx = x;
+                    sy = y;
+                }
+            }
+    }
+    const std::size_t s0 = static_cast<std::size_t>(sy) * ww + sx;
+    if (std::fabs(map[s0]) > tolOf(map[s0])) return;  // the focus point is not in focus: nothing to grow from
+    std::vector<unsigned char> in(map.size(), 0);
+    std::vector<int> q;
+    q.reserve(map.size() / 4);
+    in[s0] = 1;
+    q.push_back(static_cast<int>(s0));
+    for (std::size_t k = 0; k < q.size(); ++k) {
+        const int i = q[k];
+        const int x = i % ww, y = i / ww;
+        const float r = map[static_cast<std::size_t>(i)];
+        const int nb[4] = {x > 0 ? i - 1 : -1, x + 1 < ww ? i + 1 : -1, y > 0 ? i - ww : -1, y + 1 < hh ? i + ww : -1};
+        for (int j : nb) {
+            if (j < 0 || in[static_cast<std::size_t>(j)] != 0) continue;
+            const float rn = map[static_cast<std::size_t>(j)];
+            if (std::fabs(rn - r) > stepT || !reach(rn)) continue;
+            in[static_cast<std::size_t>(j)] = 1;
+            q.push_back(j);
+        }
+    }
+    int cells = 0, lowered = 0;
+    const double slope = (1.0 + kSubjectTaper) / kSubjectTaper;
+    for (int i : q) {
+        float& r = map[static_cast<std::size_t>(i)];
+        const double a = std::fabs(r), tol = tolOf(r);
+        double na;
+        if (a <= tol) {
+            na = 0.0;
+            st.subjectMask[static_cast<std::size_t>(i)] = 1;
+            ++cells;
+        } else {
+            na = std::min((a - tol) * slope, a);
+        }
+        if (a - na > 0.5) ++lowered;
+        r = static_cast<float>(std::copysign(na, static_cast<double>(r)));
+    }
+    st.subjectCells = cells;
+    st.subjectLowered = lowered;
+}
+
 std::string radiusMapImpl(const Still& im, const BokehDepth& d, const BokehParams& p, std::vector<float>& map, int& ww, int& hh,
                           BokehStats& st, Exec& ex, std::vector<unsigned char>* excl = nullptr) {
     const int w = im.w, h = im.h;
@@ -1009,6 +1127,8 @@ std::string radiusMapImpl(const Still& im, const BokehDepth& d, const BokehParam
         });
         st.guidedMs = msSince(tgf);
     }
+    // B33.5: the whole connected subject in focus (objects on the matte path; the reference pipeline keeps the map)
+    if (p.matte && !st.onPerson) subjectFocus(map, ww, hh, p, ds, base / ds * kp / kFfWidthMm * w / 2.0, cap, d.width, d.height, st);
     for (std::size_t i = 0; i < rho.size(); ++i) mx = std::max(mx, std::fabs(map[i]));
     if (excl != nullptr && p.refine) {
         // B33.1 (behind_exclusion in the reference): behind cells within 2 gr cells of a sharp subject cell more than
@@ -2820,6 +2940,7 @@ std::string renderImpl(Still& im, const BokehTone& tone, const BokehDepth& d, co
 #endif
     st.threads = ex.threads;
     st.cpuMask = ex.cpus.load();
+    st.cpuRepins = ex.repins.load();
     st.workerNice = ex.niceSeen.load();
     st.callerNice = niceOf(threadId());
     st.regions = ex.regions.load();
@@ -3117,6 +3238,8 @@ constexpr float kEvidEps = 0.02f;
 // (and at least kSilhouetteMin output px): a depth jump, not a surface's (noisy) gradual fall-off
 constexpr float kSilhouetteShare = 0.25f, kSilhouetteMin = 6.0f;
 constexpr int kPal = 6;           // colours per palette
+constexpr float kWcFallback = 0.35f;  // B33.5: below this colour separation the band label is the depth matte's
+constexpr int kLabelSmooth = 2;       // B33.5: the label majority window's half side (render px)
 constexpr float kPalMin = 0.08f;  // a further palette colour differs by at least this (encoded RGB)
 struct Palette {
     int n = 0;
@@ -3368,9 +3491,45 @@ bool colourMatte(int w, int h, Px px, const std::vector<float>& alpha0, const st
                                         : -(kPrior0 + kPriorD * std::min(dist / std::max(D, 1.0f), 1.0f));
                 float wc = 0;
                 lab[i] = MatteCtx::decide(I, f, bb, prior, &wc) ? 3 : 2;
+                // B33.5: where the object's and the background's colours do not separate (glossy black beside a dark
+                // shadow) the colour says nothing: the depth matte decides (alpha.5's dark chips beside the mouthpiece)
+                if (wc < kWcFallback) lab[i] = fg0 ? 3 : 2;
                 ctx.wc[i] = static_cast<unsigned char>(wc * 255.0f + 0.5f);
             }
     });
+    // B33.5: labels smoothed in space: a band pixel takes the majority of the (2 kLabelSmooth + 1)^2 labels around it,
+    // so the colour cannot flip single pixels or thin chains of them (alpha.5's specks along the side panel)
+    {
+        const int r = kLabelSmooth;
+        std::vector<unsigned char> fgv(lab.size());
+        for (std::size_t i = 0; i < lab.size(); ++i) fgv[i] = (lab[i] == 1 || lab[i] == 3) ? 1 : 0;
+        std::vector<unsigned short> rows(lab.size());
+        parallelRows(h, ex, [&](int a, int b) {
+            for (int y = a; y < b; ++y) {
+                const unsigned char* s0 = fgv.data() + static_cast<std::size_t>(y) * w;
+                unsigned short* o = rows.data() + static_cast<std::size_t>(y) * w;
+                int n = 0;
+                for (int x = 0; x < std::min(r, w); ++x) n += s0[x];
+                for (int x = 0; x < w; ++x) {
+                    if (x + r < w) n += s0[x + r];
+                    if (x - r - 1 >= 0) n -= s0[x - r - 1];
+                    o[x] = static_cast<unsigned short>(n);
+                }
+            }
+        });
+        parallelRows(h, ex, [&](int a, int b) {
+            for (int y = a; y < b; ++y)
+                for (int x = 0; x < w; ++x) {
+                    const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                    if (lab[i] < 2) continue;
+                    int n = 0, tot = 0;
+                    for (int yy = std::max(y - r, 0); yy <= std::min(y + r, h - 1); ++yy) n += rows[static_cast<std::size_t>(yy) * w + x];
+                    tot = (std::min(y + r, h - 1) - std::max(y - r, 0) + 1) * (std::min(x + r, w - 1) - std::max(x - r, 0) + 1);
+                    if (2 * n > tot) lab[i] = 3;
+                    else if (2 * n < tot) lab[i] = 2;
+                }
+        });
+    }
     // connectivity (4-neighbours; seeds only in band cells): a band label must reach the sure region of its own kind
     // through its own kind; the frame border counts as sure background
     std::vector<int> bandCells;
@@ -3612,6 +3771,123 @@ void guidedMatte(int w, int h, int q, int fw, SharpAt sharpAt, std::vector<float
 }
 
 
+// B33.5: the object's final matte as one region (render scale wr x hr, scale q to the full-res alpha w x h): render px
+// whose largest full-res alpha is at least kCoreAlpha form the core; core px connected (4-neighbours) to the subject
+// (the focus point, the subject mask's cells, or sure object outside the band) are kept; band px of other core
+// components (fragments: alpha.5's floating chips beside the mouthpiece) and faint band px touching no kept core get
+// alpha 0; band px below the core not connected to the background outside the band or the frame border (holes, up to
+// maxHole render px each) get alpha 1.
+constexpr float kCoreAlpha = 0.25f;
+void connectSubject(int w, int h, int q, int wr, int hr, const MatteBand& band, const BokehParams& p, BokehStats& st, float* alpha, int maxHole) {
+    const std::size_t nr = static_cast<std::size_t>(wr) * hr;
+    std::vector<float> am(nr, 0.0f);
+    for (int y = 0; y < h; ++y) {
+        const std::size_t ry = static_cast<std::size_t>(std::min(y / q, hr - 1)) * wr;
+        for (int x = 0; x < w; ++x) {
+            float& v = am[ry + std::min(x / q, wr - 1)];
+            v = std::max(v, alpha[static_cast<std::size_t>(y) * w + x]);
+        }
+    }
+    // 0 unvisited, 1 core, 2 kept core, 3 faint/bg, 4 bg reached
+    std::vector<unsigned char> m(nr);
+    for (std::size_t i = 0; i < nr; ++i) m[i] = am[i] >= kCoreAlpha ? 1 : 3;
+    const int sw = st.subjectW, sh = st.subjectH;
+    const bool haveSubj = sw > 0 && sh > 0 && st.subjectMask.size() == static_cast<std::size_t>(sw) * sh;
+    std::vector<int> qu;
+    const auto push = [&](std::size_t i, unsigned char to) {
+        m[i] = to;
+        qu.push_back(static_cast<int>(i));
+    };
+    const int fx = std::min(std::max(static_cast<int>(p.focusX * wr), 0), wr - 1), fy = std::min(std::max(static_cast<int>(p.focusY * hr), 0), hr - 1);
+    for (int y = 0; y < hr; ++y)
+        for (int x = 0; x < wr; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * wr + x;
+            if (m[i] != 1) continue;
+            bool seed = !band.in(x, y) || (std::abs(x - fx) <= 2 && std::abs(y - fy) <= 2);
+            if (!seed && haveSubj) {
+                const int cx = std::min(static_cast<int>(static_cast<long long>(x) * sw / wr), sw - 1), cy = std::min(static_cast<int>(static_cast<long long>(y) * sh / hr), sh - 1);
+                seed = st.subjectMask[static_cast<std::size_t>(cy) * sw + cx] != 0;
+            }
+            if (seed) push(i, 2);
+        }
+    const auto flood = [&](unsigned char from, unsigned char to) {
+        for (std::size_t k = 0; k < qu.size(); ++k) {
+            const int i = qu[k];
+            const int x = i % wr, y = i / wr;
+            const int nb[4] = {x > 0 ? i - 1 : -1, x + 1 < wr ? i + 1 : -1, y > 0 ? i - wr : -1, y + 1 < hr ? i + wr : -1};
+            for (int j : nb)
+                if (j >= 0 && m[static_cast<std::size_t>(j)] == from) push(static_cast<std::size_t>(j), to);
+        }
+        qu.clear();
+    };
+    flood(1, 2);
+    // the background: below the core outside the band, or on the frame border
+    for (int y = 0; y < hr; ++y)
+        for (int x = 0; x < wr; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * wr + x;
+            if (m[i] == 3 && (!band.in(x, y) || x == 0 || y == 0 || x == wr - 1 || y == hr - 1)) push(i, 4);
+        }
+    flood(3, 4);
+    // holes (3 left): filled when small; fragments (1 left): dropped
+    std::vector<unsigned char> act(nr, 0);  // 1 drop, 2 fill
+    int frag = 0, holes = 0;
+    for (std::size_t s0 = 0; s0 < nr; ++s0) {
+        if (m[s0] != 3) continue;
+        push(s0, 5);
+        flood(3, 5);  // qu is cleared by flood; collect the component again for its size
+        std::vector<int> comp;
+        comp.push_back(static_cast<int>(s0));
+        for (std::size_t k = 0; k < comp.size(); ++k) {
+            const int i = comp[k];
+            const int x = i % wr, y = i / wr;
+            const int nb[4] = {x > 0 ? i - 1 : -1, x + 1 < wr ? i + 1 : -1, y > 0 ? i - wr : -1, y + 1 < hr ? i + wr : -1};
+            for (int j : nb)
+                if (j >= 0 && m[static_cast<std::size_t>(j)] == 5) {
+                    m[static_cast<std::size_t>(j)] = 6;
+                    comp.push_back(j);
+                }
+            m[static_cast<std::size_t>(i)] = 6;
+        }
+        if (static_cast<int>(comp.size()) <= maxHole)
+            for (int i : comp) act[static_cast<std::size_t>(i)] = 2;
+    }
+    for (int y = 0; y < hr; ++y)
+        for (int x = 0; x < wr; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * wr + x;
+            if (m[i] == 1) {
+                act[i] = 1;
+                continue;
+            }
+            // faint px beside no kept core (8-neighbours)
+            if (m[i] == 4 && am[i] > 0.0f && band.in(x, y)) {
+                bool near = false;
+                for (int yy = std::max(y - 1, 0); yy <= std::min(y + 1, hr - 1) && !near; ++yy)
+                    for (int xx = std::max(x - 1, 0); xx <= std::min(x + 1, wr - 1); ++xx)
+                        if (m[static_cast<std::size_t>(yy) * wr + xx] == 2) {
+                            near = true;
+                            break;
+                        }
+                if (!near) act[i] = 1;
+            }
+        }
+    for (int y = 0; y < h; ++y) {
+        const std::size_t ry = static_cast<std::size_t>(std::min(y / q, hr - 1)) * wr;
+        for (int x = 0; x < w; ++x) {
+            const unsigned char a = act[ry + std::min(x / q, wr - 1)];
+            float& v = alpha[static_cast<std::size_t>(y) * w + x];
+            if (a == 1 && v > 0.0f) {
+                v = 0.0f;
+                ++frag;
+            } else if (a == 2 && v < 1.0f) {
+                v = 1.0f;
+                ++holes;
+            }
+        }
+    }
+    st.fragmentPx = frag;
+    st.holePx = holes;
+}
+
 std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, const BokehParams& p, BokehStats& st) {
     const auto t0 = Clock::now();
     const CallerPin callerPin(p);
@@ -3779,6 +4055,8 @@ std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, c
         // keeps it; around an object's silhouette the colour matte replaces it)
         guidedMatte(w, h, q, fw, sharpAt, alpha, rowLo, rowHi, ex, st);
         if (colour) refineFull(w, h, q, sharpPx, ctx, alpha.data(), zone, ex);
+        // B33.5: one connected object, its small holes filled, no fragments left in the background
+        if (colour) connectSubject(w, h, q, wr, hr, ctx.band, p, st, alpha.data(), static_cast<int>(ctx.band.D * ctx.band.D));
         const MatteBand& band = ctx.band;
         // ---- the background fill: the blur's still with the matte's object (alpha > 0, grown 2 px) replaced from the
         // background around it, and the working radius of those cells (within reach of the visible blur) replaced by the
@@ -3962,6 +4240,7 @@ std::string renderMatte(Still& im, const BokehTone& tone, const BokehDepth& d, c
     });
     st.upMs = msSince(tc);
     st.cpuMask |= ex.cpus.load();  // B33.4: the matte, fill and composite regions too
+    st.cpuRepins += ex.repins.load();
     st.maxRadius *= static_cast<float>(q);
     st.capRadius *= static_cast<float>(q);
     st.totalMs = msSince(t0);
@@ -4030,18 +4309,60 @@ std::string bokehRadiusMap(const float* rgb, int width, int height, std::size_t 
 namespace {
 
 // B33.3: the focus guard around a render (see BokehParams::guardCount).
+// B33.5: on the matte path it also judges the whole subject in tiles (kGuardTiles across the short side): every tile
+// mostly (kGuardTileShare) inside the subject mask with detail in the sharp still must keep 1 - guardMaxLoss of it.
+// alpha.5 blurred the lower third of a close object while the window at the focus point kept ratio 1.0.
+constexpr int kGuardTiles = 12;
+constexpr double kGuardTileShare = 0.95;
 struct Guard {
     struct Win {
         int x0, y0, x1, y1;
         double sharp;
     };
     std::vector<Win> wins;
+    int tile = 0, tx = 0, ty = 0;
+    std::vector<double> tileSharp;
+    // detail of a tile on every other pixel and row (the guard's own cost stays a few ms at 12 MP)
+    static double tileDetail(const Still& im, int x0, int y0, int x1, int y1) {
+        x0 = std::max(x0, 1);
+        y0 = std::max(y0, 1);
+        x1 = std::min(x1, im.w - 1);
+        y1 = std::min(y1, im.h - 1);
+        if (x1 <= x0 || y1 <= y0) return 0.0;
+        const auto luma = [&](int x, int y) -> double {
+            if (im.rgba != nullptr) {
+                const std::uint8_t* q = im.rgba + static_cast<std::size_t>(y) * im.stride + static_cast<std::size_t>(x) * 4;
+                return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+            }
+            const float* q = im.rgb + static_cast<std::size_t>(y) * im.stride + static_cast<std::size_t>(x) * 3;
+            return 255.0 * (0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2]);
+        };
+        double sum = 0;
+        int n = 0;
+        for (int y = y0; y < y1; y += 2)
+            for (int x = x0; x < x1; x += 2) {
+                const double gx = 0.5 * (luma(x + 1, y) - luma(x - 1, y));
+                const double gy = 0.5 * (luma(x, y + 1) - luma(x, y - 1));
+                sum += gx * gx + gy * gy;
+                ++n;
+            }
+        return n > 0 ? sum / n : 0.0;
+    }
     Guard(const Still& im, const BokehParams& p) {
         for (int i = 0; i < std::min(std::max(p.guardCount, 0), 2); ++i) {
             Win g{};
             bokehGuardWindow(im.w, im.h, p.guardX[i], p.guardY[i], p.guardHalf, g.x0, g.y0, g.x1, g.y1);
             g.sharp = bokehWindowDetail(im.rgba, im.rgb, im.stride, im.w, im.h, g.x0, g.y0, g.x1, g.y1);
             wins.push_back(g);
+        }
+        if (p.guardCount > 0 && p.matte && im.w >= 32 && im.h >= 32) {
+            tile = std::max(16, std::min(im.w, im.h) / kGuardTiles);
+            tx = (im.w + tile - 1) / tile;
+            ty = (im.h + tile - 1) / tile;
+            tileSharp.assign(static_cast<std::size_t>(tx) * ty, 0.0);
+            for (int j = 0; j < ty; ++j)
+                for (int i = 0; i < tx; ++i)
+                    tileSharp[static_cast<std::size_t>(j) * tx + i] = tileDetail(im, i * tile, j * tile, std::min((i + 1) * tile, im.w), std::min((j + 1) * tile, im.h));
         }
     }
     void judge(const Still& im, const BokehParams& p, BokehStats& st) const {
@@ -4054,9 +4375,40 @@ struct Guard {
             if (worst < 0.0f || r < worst) worst = r;
         }
         st.focusRatio = worst;
+        // the subject's tiles
+        float tw = -1.0f;
+        int judged = 0;
+        const int sw = st.subjectW, sh = st.subjectH;
+        if (tile > 0 && sw > 0 && sh > 0 && st.subjectMask.size() == static_cast<std::size_t>(sw) * sh) {
+            for (int j = 0; j < ty; ++j)
+                for (int i = 0; i < tx; ++i) {
+                    const double sharp = tileSharp[static_cast<std::size_t>(j) * tx + i];
+                    if (!(sharp >= kGuardMinDetail)) continue;
+                    const int x0 = i * tile, y0 = j * tile, x1 = std::min((i + 1) * tile, im.w), y1 = std::min((j + 1) * tile, im.h);
+                    int inS = 0, n = 0;
+                    for (int y = y0; y < y1; y += 4)
+                        for (int x = x0; x < x1; x += 4) {
+                            const int cx = std::min(static_cast<int>(static_cast<long long>(x) * sw / im.w), sw - 1);
+                            const int cy = std::min(static_cast<int>(static_cast<long long>(y) * sh / im.h), sh - 1);
+                            inS += st.subjectMask[static_cast<std::size_t>(cy) * sw + cx];
+                            ++n;
+                        }
+                    if (n == 0 || inS < kGuardTileShare * n) continue;
+                    const float r = static_cast<float>(tileDetail(im, x0, y0, x1, y1) / sharp);
+                    ++judged;
+                    if (tw < 0.0f || r < tw) tw = r;
+                }
+        }
+        st.subjectTileRatio = tw;
+        st.subjectTiles = judged;
+        char buf[96];
         if (worst >= 0.0f && worst < 1.0f - p.guardMaxLoss) {
-            char buf[64];
             std::snprintf(buf, sizeof(buf), "focus_region_blurred (ratio %.2f)", static_cast<double>(worst));
+            st.reason = buf;
+            st.applied = false;
+            st.focusGuarded = true;
+        } else if (tw >= 0.0f && tw < 1.0f - p.guardMaxLoss) {
+            std::snprintf(buf, sizeof(buf), "focus_region_blurred (subject tile ratio %.2f)", static_cast<double>(tw));
             st.reason = buf;
             st.applied = false;
             st.focusGuarded = true;

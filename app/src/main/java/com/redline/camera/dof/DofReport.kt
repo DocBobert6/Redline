@@ -74,7 +74,11 @@ data class DofShot(
      * B33.4: the colour matte and the background fill: render px moved to the object / to the background by colour, the
      * render px filled from the background under the object and the radius cells filled (null when not applied).
      */
-    val matteEdges: Map<String, Int>? = null
+    val matteEdges: Map<String, Int>? = null,
+    /** B33.5: the whole-subject focus and its tile guard ([DofStage] fills it from the native stats). */
+    val subject: Map<String, Any?>? = null,
+    /** B33.5: render tasks that found their thread off its pinned CPUs and pinned it again. */
+    val cpuRepins: Int? = null
 ) {
     fun toMap(): Map<String, Any?> = linkedMapOf(
         "base" to base,
@@ -123,7 +127,9 @@ data class DofShot(
         "spare_cores" to spareCores,
         "confidence_basis" to confidenceBasis,
         "focus_guard_ratio" to focusGuardRatio?.let { r3(it) },
-        "matte_edges" to matteEdges
+        "matte_edges" to matteEdges,
+        "subject" to subject,
+        "cpu_repins" to cpuRepins
     )
 }
 
@@ -176,6 +182,8 @@ data class DofReport(
     val queued: Int = 0,
     val replaced: Int = 0,
     val overflow: Int = 0,
+    /** B33.5: shots taken past [QUEUE_CAPACITY] (waiting in a spill file instead of being dropped). */
+    val spilled: Int = 0,
     val maxQueueDepth: Int = 0,
     val queueDepth: Int = 0,
     val maxTimeToFinalMs: Long = 0,
@@ -204,7 +212,12 @@ data class DofReport(
     }
 
     /** B31.1: a shot went to the background queue ([depth] = jobs waiting or running after it). */
-    fun enqueued(depth: Int): DofReport = copy(queued = queued + 1, queueDepth = depth, maxQueueDepth = maxOf(maxQueueDepth, depth))
+    fun enqueued(depth: Int, spilledNow: Boolean = false): DofReport = copy(
+        queued = queued + 1,
+        spilled = spilled + if (spilledNow) 1 else 0,
+        queueDepth = depth,
+        maxQueueDepth = maxOf(maxQueueDepth, depth)
+    )
 
     /** B31.1: the queue's depth changed (a job started or finished). */
     fun depth(d: Int): DofReport = copy(queueDepth = d)
@@ -254,6 +267,9 @@ data class DofReport(
         "queued" to queued,
         "replaced" to replaced,
         "queue_overflow" to overflow,
+        "queue_dropped" to overflow,
+        "queue_spilled" to spilled,
+        "queue_backlog" to QUEUE_BACKLOG,
         "queue_depth" to queueDepth,
         "max_queue_depth" to maxQueueDepth,
         "queue_capacity" to QUEUE_CAPACITY,
@@ -286,10 +302,29 @@ data class DofReport(
         const val SKIP_BURST_STRESS = "burst stress run shot (not kept)"
         const val SKIP_B13_STRESS = "B13 stress run shot (not kept)"
         const val SKIP_QUEUE_FULL = "DOF queue full"
+
+        /** B33.5: the only drop left: the backlog is at [QUEUE_BACKLOG] or the spill file would not fit. */
+        fun queueFullReason(inFlight: Int, roomOnDisk: Boolean): String = if (!roomOnDisk) {
+            "$SKIP_QUEUE_FULL (low storage, $inFlight in flight)"
+        } else {
+            "$SKIP_QUEUE_FULL ($inFlight in flight, backlog $QUEUE_BACKLOG)"
+        }
         const val SKIP_NO_PHOTO = "photo not saved"
 
-        /** B33.1: shots in flight at most (waiting, in depth, waiting for the bokeh, in bokeh, being replaced). */
+        /**
+         * B33.1: shots in flight (waiting, in depth, waiting for the bokeh, in bokeh, being replaced) that are worked on
+         * with their pixels in memory. B33.5: no longer a limit; past it a shot waits in a spill file.
+         */
         const val QUEUE_CAPACITY = 4
+
+        /**
+         * B33.5: shots in flight at most (the rest wait as spill files of ~4 bytes/px in the app cache, ~49 MB at 12 MP,
+         * plus the camera JPEG each holds for its EXIF): past this, or with too little free storage, a shot stays sharp.
+         */
+        const val QUEUE_BACKLOG = 16
+
+        /** B33.5: free cache storage kept beyond a spill file before a shot is dropped instead. */
+        const val SPILL_RESERVE_BYTES = 256L * 1024 * 1024
         const val SAVE_PATH_NOTE =
             "the sharp photo is saved first (shutter to saved never waits for DOF); depth + bokeh run on the background DOF " +
                 "queue when the capture pipeline is idle and the same MediaStore item is rewritten in place"
@@ -323,16 +358,28 @@ private fun r3(v: Double) = Math.round(v * 1000.0) / 1000.0
  * B33.1: the DOF queue's shots in flight, from enqueue to their record (B31.1 compared only the waiting ones with the
  * capacity, so a running job made a depth of 5 against a capacity of 4: device run 2026-11-29). Not thread-safe (the
  * stage holds its queue lock).
+ *
+ * B33.5: [capacity] no longer refuses a shot. The 2026-12-21 19:40 run dropped 5 of 11 shots ("DOF queue full (4 in
+ * flight)") and left them sharp. A shot beyond [capacity] is now taken too (its pixels wait in a spill file, so only
+ * the shots being worked on hold memory) up to [backlog] in flight; only past that, or when [accept] is told storage is
+ * short, is a shot dropped. [spilled] counts the shots taken past [capacity].
  */
-class DofQueueCount(val capacity: Int) {
+class DofQueueCount(val capacity: Int, val backlog: Int = DofReport.QUEUE_BACKLOG) {
     var inFlight = 0
         private set
     var maxInFlight = 0
         private set
+    var spilled = 0
+        private set
 
-    /** True when the shot is taken (then in flight until [finish]); false when [capacity] are already in flight. */
-    fun accept(): Boolean {
-        if (inFlight >= capacity) return false
+    /**
+     * True when the shot is taken (then in flight until [finish]); false only when [backlog] are already in flight or
+     * [roomOnDisk] is false while [capacity] or more are (the spill file would not fit).
+     */
+    fun accept(roomOnDisk: Boolean = true): Boolean {
+        if (inFlight >= backlog) return false
+        if (inFlight >= capacity && !roomOnDisk) return false
+        if (inFlight >= capacity) spilled++
         inFlight++
         maxInFlight = maxOf(maxInFlight, inFlight)
         return true

@@ -1411,7 +1411,9 @@ void testFocusGuard() {
     const GuardShot off = guardShot(0.9f, 0.85f, true, 0, 24);
     check(off.err.empty() && off.st.applied && off.st.focusRatio < 0.0f, "focus guard: off when no windows are given");
     const GuardShot flat = guardShot(0.9f, 0.85f, false, 1, 24);
-    std::printf("focus guard, featureless AF region: applied %d, ratio %.3f\n", flat.st.applied ? 1 : 0, static_cast<double>(flat.st.focusRatio));
+    std::printf("focus guard, featureless AF region: applied %d, ratio %.3f, subject tiles %d ratio %.3f cells %d, reason '%s'\n", flat.st.applied ? 1 : 0,
+                static_cast<double>(flat.st.focusRatio), flat.st.subjectTiles, static_cast<double>(flat.st.subjectTileRatio), flat.st.subjectCells,
+                flat.st.reason.c_str());
     check(flat.st.applied && flat.st.focusRatio < 0.0f, "focus guard: a featureless window is not judged");
 }
 
