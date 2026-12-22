@@ -121,6 +121,9 @@ struct BokehStats {
     // whether it rejected the render.
     float focusRatio = -1.0f;
     bool focusGuarded = false;
+    // B33.4: the matte's colour decision (band pixels the depth matte had as background and the colour made object, and
+    // the reverse), the render px of the background fill's hole and the working cells whose radius it replaced
+    int matteToFg = 0, matteToBg = 0, bgFilledPx = 0, mapFilledCells = 0;
 };
 
 /** In place on RGBA8 (alpha kept). Empty string = success (applied or gated; see stats), else an error. */
@@ -146,9 +149,10 @@ void bokehGuardWindow(int w, int h, float fx, float fy, float half, int& x0, int
 constexpr double kGuardMinDetail = 4.0;
 
 /**
- * B33.3: pins the calling thread to every allowed CPU but the highest-numbered big core (spare true; the fastest cluster
- * on the baseline device, left to the camera while the viewfinder shows), or back to every allowed CPU (false). Threads
- * the caller spawns afterwards inherit the mask. Returns the pinned set as a bit mask (0: not pinned / not Linux).
+ * B33.3: pins the calling thread, with spare true, to the big cores but the highest-numbered one (B33.4; the fastest
+ * cluster on the baseline device, left to the camera while the viewfinder shows; with fewer than three big cores, every
+ * allowed CPU but the top big one), or back to every allowed CPU (false). Threads the caller spawns afterwards inherit the
+ * mask. Returns the pinned set as a bit mask (0: not pinned / not Linux).
  */
 std::uint64_t bokehPinCallerSpareTop(bool spare);
 

@@ -1007,6 +1007,252 @@ void testCloseMatte() {
     check(diff / cnt < 0.01, "half-resolution blur matches the full-resolution blur in the background");
 }
 
+// B33.4 (device run of alpha.4: a small glossy black object with blue side panels and a thin mouthpiece on a speckled
+// white counter, AF 0.185 m): a dark ragged fringe along the silhouette, a dark smeared halo in the background around it
+// and the mouthpiece's top blurred. The scene: a black glossy body (highlight streaks, one near its edge) with a marbled
+// light-blue side panel and a thin mouthpiece on top, over a light speckled background that recedes; the depth map is
+// coarse (10 px cells), soft at the object's edge and misses the mouthpiece's top 60 px. The ground truth background is
+// the same render of the background alone (the object's depth only at the focus point, so the anchors match).
+constexpr int kEW = 1500, kEH = 1000, kEDW = 150, kEDH = 100;
+struct EdgeShot {
+    double haloDark = 0, haloFrac = 0, protrusion = 0, ringErr = 0, ms = 0;
+    int fringeOut = 0, fringeIn = 0;
+    redline::BokehStats st;
+    std::vector<float> out, gt;
+};
+
+// 0 background, 1 body, 2 panel, 3 mouthpiece
+int edgePart(double x, double y) {
+    const auto rrect = [](double x, double y, double x0, double y0, double x1, double y1, double rc) {
+        const double cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, hu = (x1 - x0) / 2, hv = (y1 - y0) / 2;
+        const double du = std::max(std::fabs(x - cx) - hu + rc, 0.0), dv = std::max(std::fabs(y - cy) - hv + rc, 0.0);
+        return std::hypot(du, dv) < rc && std::fabs(x - cx) < hu && std::fabs(y - cy) < hv;
+    };
+    if (rrect(x, y, 600, 380, 900, 1000, 45)) return 1;
+    if (rrect(x, y, 860, 420, 975, 975, 20)) return 2;
+    // the mouthpiece: a slightly tapered thin top
+    if (y >= 200 && y < 395) {
+        const double half = 55 + 10 * (y - 200) / 195.0;
+        if (std::fabs(x - 750) < half && rrect(x, y, 750 - half - 1, 200, 750 + half + 1, 420, 18)) return 3;
+    }
+    return 0;
+}
+
+float edgeHash(int x, int y) {
+    std::uint32_t s = static_cast<std::uint32_t>(x) * 73856093u ^ static_cast<std::uint32_t>(y) * 19349663u;
+    s ^= s >> 13;
+    s *= 0x5bd1e995u;
+    s ^= s >> 15;
+    return (s & 0xffffff) / 16777216.0f;
+}
+
+void edgeBackground(double x, double y, float* o) {
+    // a light speckled counter / wall with soft colour patches far away
+    const double v = 0.78 + 0.05 * std::sin(x * 0.031 + y * 0.017) * std::cos(y * 0.023 - x * 0.011);
+    o[0] = static_cast<float>(v + 0.06 * std::exp(-((x - 1250) * (x - 1250) + (y - 250) * (y - 250)) / 30000.0));
+    o[1] = static_cast<float>(v + 0.04 * std::exp(-((x - 1250) * (x - 1250) + (y - 250) * (y - 250)) / 30000.0));
+    o[2] = static_cast<float>(v - 0.25 * std::exp(-((x - 1250) * (x - 1250) + (y - 250) * (y - 250)) / 30000.0));
+    // speckles: small dark and grey flecks on a 9 px lattice
+    const int gx = static_cast<int>(x) / 9, gy = static_cast<int>(y) / 9;
+    const float hsh = edgeHash(gx, gy);
+    if (hsh < 0.18f) {
+        const double sx = gx * 9 + 2 + 5 * edgeHash(gy, gx), sy = gy * 9 + 2 + 5 * edgeHash(gx + 7, gy + 3);
+        if (std::hypot(x - sx, y - sy) < 1.6) {
+            const float dv = hsh < 0.06f ? 0.45f : 0.65f;
+            o[0] = o[1] = o[2] = dv;
+        }
+    }
+}
+
+void edgeObject(int part, double x, double y, float* o) {
+    if (part == 2) {  // marbled light blue
+        const double m = 0.5 + 0.5 * std::sin(x * 0.09 + 3 * std::sin(y * 0.021) + y * 0.013);
+        o[0] = static_cast<float>(0.35 + 0.25 * m);
+        o[1] = static_cast<float>(0.62 + 0.18 * m);
+        o[2] = static_cast<float>(0.88 + 0.08 * m);
+        return;
+    }
+    o[0] = o[1] = o[2] = 0.05f;
+    o[2] = 0.07f;
+    // glossy highlights: a streak 25 px inside the body's left edge, a patch on the mouthpiece, a band across the shoulder
+    if (part == 1 && x > 622 && x < 638 && y > 440 && y < 900) o[0] = o[1] = o[2] = 0.92f;
+    if (part == 3 && std::hypot(x - 775, y - 300) < 14) o[0] = o[1] = o[2] = 0.95f;
+    if (part == 1 && y > 400 && y < 412 && x > 660 && x < 840) o[0] = o[1] = o[2] = 0.85f;
+}
+
+// inverse depth: the background recedes from the bottom (0.6) to the top (0.25); the object at 0.85
+double edgeBgDepth(double y) { return 0.25 + 0.35 * std::pow(y / kEH, 2.0); }
+
+EdgeShot edgeShot(float halfAbove) {
+    const float lo = -14, hi = 1;
+    static const std::vector<float> tt = toneTable(512, lo, hi);
+    const redline::BokehTone t = tone(tt, lo, hi);
+    const int w = kEW, h = kEH, dw = kEDW, dh = kEDH;
+    std::vector<float> img(static_cast<std::size_t>(w) * h * 3), bg(img.size());
+    std::vector<unsigned char> part(static_cast<std::size_t>(w) * h);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * w + x;
+            // 2x2 supersampled coverage of the object for anti-aliased edges
+            float acc[3] = {0, 0, 0}, b[3];
+            edgeBackground(x + 0.5, y + 0.5, b);
+            int pc = 0;
+            for (int sy = 0; sy < 2; ++sy)
+                for (int sx = 0; sx < 2; ++sx) {
+                    const double X = x + 0.25 + 0.5 * sx, Y = y + 0.25 + 0.5 * sy;
+                    const int pt = edgePart(X, Y);
+                    float o[3];
+                    if (pt != 0) {
+                        edgeObject(pt, X, Y, o);
+                        ++pc;
+                    } else {
+                        for (int c = 0; c < 3; ++c) o[c] = b[c];
+                    }
+                    for (int c = 0; c < 3; ++c) acc[c] += o[c] * 0.25f;
+                }
+            part[i] = static_cast<unsigned char>(edgePart(x + 0.5, y + 0.5));
+            for (int c = 0; c < 3; ++c) {
+                img[i * 3 + c] = acc[c];
+                bg[i * 3 + c] = b[c];
+            }
+            (void)pc;
+        }
+    // the coarse depth: the object as the model sees it (no mouthpiece above y 260), soft at its edge (3x3 cell box)
+    std::vector<float> depth(static_cast<std::size_t>(dw) * dh), depthBg(depth.size());
+    std::vector<float> raw(depth.size());
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x) {
+            const double X = (x + 0.5) * w / dw, Y = (y + 0.5) * h / dh;
+            const int pt = edgePart(X, Y);
+            const bool seen = pt != 0 && !(pt == 3 && Y < 260);
+            raw[static_cast<std::size_t>(y) * dw + x] = static_cast<float>(seen ? 0.85 : edgeBgDepth(Y));
+            // ground truth: the object's depth only at the focus point
+            depthBg[static_cast<std::size_t>(y) * dw + x] = static_cast<float>(std::hypot(X - 750, Y - 700) < 25 ? 0.85 : edgeBgDepth(Y));
+        }
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x) {
+            double s = 0;
+            int n = 0;
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int xx = std::min(std::max(x + dx, 0), dw - 1), yy = std::min(std::max(y + dy, 0), dh - 1);
+                    s += raw[static_cast<std::size_t>(yy) * dw + xx];
+                    ++n;
+                }
+            depth[static_cast<std::size_t>(y) * dw + x] = static_cast<float>(s / n);
+        }
+    redline::BokehParams p;
+    p.focalMm = 35;
+    p.aperture = 2.8f;
+    p.focusM = 0.19f;
+    p.focusX = 0.5f;
+    p.focusY = 0.7f;
+    p.phoneN = 13.1f;
+    p.focusBandD = 0.322f;
+    p.workMax = 512;
+    p.threads = 2;
+    p.matte = true;
+    p.halfAbove = halfAbove;
+    redline::BokehDepth d;
+    d.depth = depth.data();
+    d.width = dw;
+    d.height = dh;
+    d.confidence = 1.0f;
+    EdgeShot r;
+    r.out = img;
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string err = redline::bokehRenderFloat(r.out.data(), w, h, static_cast<std::size_t>(w) * 3, t, d, p, r.st);
+    r.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!err.empty() || !r.st.applied) std::printf("edge shot not rendered: %s %s\n", err.c_str(), r.st.reason.c_str());
+    redline::BokehDepth dg = d;
+    dg.depth = depthBg.data();
+    redline::BokehStats sg;
+    r.gt = bg;
+    redline::bokehRenderFloat(r.gt.data(), w, h, static_cast<std::size_t>(w) * 3, t, dg, p, sg);
+    // distance (px, chamfer) to the true silhouette, outside and inside
+    std::vector<float> dOut(part.size()), dIn(part.size());
+    for (std::size_t i = 0; i < part.size(); ++i) {
+        dOut[i] = part[i] != 0 ? 0.0f : 1e9f;
+        dIn[i] = part[i] == 0 ? 0.0f : 1e9f;
+    }
+    for (std::vector<float>* dd : {&dOut, &dIn}) {
+        std::vector<float>& D = *dd;
+        for (int pass = 0; pass < 2; ++pass)
+            for (int k = 0; k < w * h; ++k) {
+                const int i = pass == 0 ? k : w * h - 1 - k;
+                const int x = i % w, y = i / w, s = pass == 0 ? -1 : 1;
+                float v = D[static_cast<std::size_t>(i)];
+                if (x + s >= 0 && x + s < w) v = std::min(v, D[static_cast<std::size_t>(i + s)] + 1.0f);
+                if (y + s >= 0 && y + s < h) {
+                    v = std::min(v, D[static_cast<std::size_t>(i + s * w)] + 1.0f);
+                    if (x - 1 >= 0) v = std::min(v, D[static_cast<std::size_t>(i + s * w - 1)] + 1.41421f);
+                    if (x + 1 < w) v = std::min(v, D[static_cast<std::size_t>(i + s * w + 1)] + 1.41421f);
+                }
+                D[static_cast<std::size_t>(i)] = v;
+            }
+    }
+    const auto luma = [](const std::vector<float>& a, std::size_t i) { return 0.2126 * a[i * 3] + 0.7152 * a[i * 3 + 1] + 0.0722 * a[i * 3 + 2]; };
+    double sum = 0, err2 = 0;
+    int n = 0, dark = 0;
+    for (std::size_t i = 0; i < part.size(); ++i) {
+        const int y = static_cast<int>(i) / w;
+        if (y < 20 || y > h - 20) continue;
+        if (dOut[i] >= 3 && dOut[i] <= 40) {
+            const double dl = luma(r.gt, i) - luma(r.out, i);
+            sum += dl;
+            err2 += std::fabs(dl);
+            dark += dl > 0.05 ? 1 : 0;
+            ++n;
+        }
+        if (dOut[i] >= 1 && dOut[i] <= 6 && luma(r.out, i) < luma(r.gt, i) - 0.1) ++r.fringeOut;
+        if (dIn[i] >= 2 && std::fabs(luma(r.out, i) - luma(img, i)) > 0.1) ++r.fringeIn;
+    }
+    r.haloDark = sum / std::max(n, 1);
+    r.haloFrac = static_cast<double>(dark) / std::max(n, 1);
+    r.ringErr = err2 / std::max(n, 1);
+    // the mouthpiece's top (the part the depth map misses), 3 px in from its edge: detail kept against the sharp still
+    double gs = 0, go = 0;
+    for (int y = 203; y < 258; ++y)
+        for (int x = 1; x < w - 1; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * w + x;
+            if (part[i] != 3 || dIn[i] < 3) continue;
+            for (const std::vector<float>* a : {&img, &r.out}) {
+                const double gx = luma(*a, i + 1) - luma(*a, i - 1), gy = luma(*a, i + w) - luma(*a, i - w);
+                (a == &img ? gs : go) += gx * gx + gy * gy;
+            }
+        }
+    // the top's own silhouette (its edge against the background, 6 px either side) carries the detail: measure that band
+    double es = 0, eo = 0;
+    for (int y = 196; y < 258; ++y)
+        for (int x = 1; x < w - 1; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * w + x;
+            if (!(x > 680 && x < 820) || (part[i] != 3 && dOut[i] > 6) || (part[i] == 3 && dIn[i] > 6)) continue;
+            for (const std::vector<float>* a : {&img, &r.out}) {
+                const double gx = luma(*a, i + 1) - luma(*a, i - 1), gy = luma(*a, i + w) - luma(*a, i - w);
+                (a == &img ? es : eo) += gx * gx + gy * gy;
+            }
+        }
+    (void)gs;
+    (void)go;
+    r.protrusion = eo / std::max(es, 1e-12);
+    return r;
+}
+
+void testDarkObjectEdges() {
+    for (float half : {24.0f, 0.0f}) {
+        const EdgeShot r = edgeShot(half);
+        std::printf("dark object edges (%s): halo darkening %.4f (ring px darker by > 0.05: %.3f, mean |err| %.4f), fringe px %d outside + %d inside, "
+                    "protrusion edge detail %.3f, colour flips to object %d / to background %d, %.0f ms (matte %.0f)\n",
+                    half > 0 ? "half res" : "full res", r.haloDark, r.haloFrac, r.ringErr, r.fringeOut, r.fringeIn, r.protrusion, r.st.matteToFg,
+                    r.st.matteToBg, r.ms, r.st.matteMs);
+        check(r.st.applied, "dark object edges: the render is applied");
+        check(r.haloDark < 0.003 && r.haloFrac < 0.005, "dark object edges: no dark halo in the background around the object");
+        check(r.ringErr < 0.01, "dark object edges: the background beside the object matches the object-free render");
+        check(r.fringeOut < 400 && r.fringeIn < 100, "dark object edges: no dark fringe outside / no holes inside the silhouette");
+        check(r.protrusion > 0.8, "dark object edges: the thin top the depth map missed stays sharp");
+    }
+}
+
 void bench(int reps) {
     const int w = 4000, h = 2667;
     const float lo = -14, hi = 1;
@@ -1184,6 +1430,7 @@ int main(int argc, char** argv) {
     testForegroundSpread();
     testNoHalo();
     testCloseMatte();
+    testDarkObjectEdges();
     testFocusGuard();
     if (!quick) {
         timing(4000, 2667);
