@@ -410,7 +410,7 @@ object RedlineNative {
         val confidence: Float
     )
 
-    private const val BOKEH_STATS = 48
+    private const val BOKEH_STATS = 55
 
     /** bokeh.h kBokehInheritNice. */
     private const val INHERIT_NICE = -1000
@@ -486,6 +486,20 @@ object RedlineNative {
         val matteToBackground = (v.getOrNull(45) ?: 0f).toInt()
         val backgroundFillPx = (v.getOrNull(46) ?: 0f).toInt()
         val radiusFillCells = (v.getOrNull(47) ?: 0f).toInt()
+
+        /**
+         * B33.5: the subject (objects): working cells of the connected in-focus region grown from the focus point and
+         * the cells whose radius the subject rule lowered; the guard over its tiles (worst ratio, null: none judged)
+         * and the tiles judged; full-res px of matte fragments dropped and holes filled; tasks that found a thread off
+         * its pinned CPUs and pinned it again.
+         */
+        val subjectCells = (v.getOrNull(48) ?: 0f).toInt()
+        val subjectLowered = (v.getOrNull(49) ?: 0f).toInt()
+        val subjectTileRatio: Float? = v.getOrNull(50)?.takeIf { it >= 0f }
+        val subjectTiles = (v.getOrNull(51) ?: 0f).toInt()
+        val fragmentPx = (v.getOrNull(52) ?: 0f).toInt()
+        val holePx = (v.getOrNull(53) ?: 0f).toInt()
+        val cpuRepins = (v.getOrNull(54) ?: 0f).toInt()
     }
 
     /**

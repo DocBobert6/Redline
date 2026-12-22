@@ -1017,6 +1017,7 @@ constexpr int kEW = 1500, kEH = 1000, kEDW = 150, kEDH = 100;
 struct EdgeShot {
     double haloDark = 0, haloFrac = 0, protrusion = 0, ringErr = 0, ms = 0;
     int fringeOut = 0, fringeIn = 0;
+    int fragments = 0, fragmentPx = 0;  // B33.5: sharp object-coloured components left in the background
     redline::BokehStats st;
     std::vector<float> out, gt;
 };
@@ -1046,6 +1047,10 @@ float edgeHash(int x, int y) {
     return (s & 0xffffff) / 16777216.0f;
 }
 
+// B33.5: dark shadows in the background beside the mouthpiece and the shoulders (glossy black object, dark shadows behind
+// it: alpha.5's floating chips)
+bool gEdgeShadows = false;
+
 void edgeBackground(double x, double y, float* o) {
     // a light speckled counter / wall with soft colour patches far away
     const double v = 0.78 + 0.05 * std::sin(x * 0.031 + y * 0.017) * std::cos(y * 0.023 - x * 0.011);
@@ -1053,6 +1058,23 @@ void edgeBackground(double x, double y, float* o) {
     o[1] = static_cast<float>(v + 0.04 * std::exp(-((x - 1250) * (x - 1250) + (y - 250) * (y - 250)) / 30000.0));
     o[2] = static_cast<float>(v - 0.25 * std::exp(-((x - 1250) * (x - 1250) + (y - 250) * (y - 250)) / 30000.0));
     // speckles: small dark and grey flecks on a 9 px lattice
+    if (gEdgeShadows) {
+        // irregular dark shadow blobs just outside the mouthpiece and the left shoulder, and a dark streak along the panel
+        // (5-17 px clear of the silhouette: a shadow touching the object is the object's colour at the background's
+        // depth, which nothing here can tell apart)
+        const double b1 = std::hypot((x - 842) / 25.0, (y - 300) / 40.0), b2 = std::hypot((x - 578) / 14.0, (y - 360) / 14.0);
+        const double b3 = std::hypot((x - 650) / 25.0, (y - 250) / 30.0), b4 = std::fabs(x - 1002) < 4 && y > 500 && y < 900 ? 0.0 : 9.0;
+        const double b = std::min(std::min(b1, b2), std::min(b3, b4)) + 0.15 * std::sin(x * 0.2) * std::sin(y * 0.17);
+        // and small dark chips tied to the silhouette by 2 px dark lines (a crack / a shadow's edge in the counter): the
+        // colour alone reaches them from the object
+        const bool chip = std::hypot(x - 852, y - 335) < 11 || std::hypot(x - 1022, y - 650) < 8 || (std::fabs(y - 335) < 1.0 && x > 800 && x < 845) ||
+                          (std::fabs(y - 650) < 1.0 && x > 970 && x < 1016);
+        if (b < 1.0 || chip) {
+            o[0] = o[1] = 0.09f;
+            o[2] = 0.1f;
+            return;
+        }
+    }
     const int gx = static_cast<int>(x) / 9, gy = static_cast<int>(y) / 9;
     const float hsh = edgeHash(gx, gy);
     if (hsh < 0.18f) {
@@ -1235,6 +1257,51 @@ EdgeShot edgeShot(float halfAbove) {
     (void)gs;
     (void)go;
     r.protrusion = eo / std::max(es, 1e-12);
+    // B33.5: fragments: 8-connected components (>= 6 px) of output px at least 8 px outside the silhouette that are
+    // darker than the object-free render by > 0.15 AND keep the sharp still's local detail there (a sharp chip, not a
+    // smear): the object's or its edge's pixels floating in the blurred background
+    {
+        std::vector<unsigned char> f(part.size(), 0);
+        for (int y = 2; y < h - 2; ++y)
+            for (int x = 2; x < w - 2; ++x) {
+                const std::size_t i = static_cast<std::size_t>(y) * w + x;
+                if (dOut[i] < 8 || dOut[i] > 120) continue;
+                if (luma(r.gt, i) - luma(r.out, i) <= 0.15) continue;
+                const double so = std::fabs(luma(r.out, i + 1) - luma(r.out, i - 1)) + std::fabs(luma(r.out, i + w) - luma(r.out, i - w));
+                const double sg = std::fabs(luma(r.gt, i + 1) - luma(r.gt, i - 1)) + std::fabs(luma(r.gt, i + w) - luma(r.gt, i - w));
+                if (so > sg + 0.04 || luma(r.out, i) < 0.3) f[i] = 1;
+            }
+        std::vector<int> q;
+        for (std::size_t s0 = 0; s0 < f.size(); ++s0) {
+            if (f[s0] != 1) continue;
+            q.assign(1, static_cast<int>(s0));
+            f[s0] = 2;
+            for (std::size_t k = 0; k < q.size(); ++k) {
+                const int x = q[k] % w, y = q[k] / w;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                        const std::size_t j = static_cast<std::size_t>(yy) * w + xx;
+                        if (f[j] == 1) {
+                            f[j] = 2;
+                            q.push_back(static_cast<int>(j));
+                        }
+                    }
+            }
+            if (q.size() >= 6) {
+                if (std::getenv("FRAG_DBG") != nullptr) {
+                    int bx0 = w, by0 = h, bx1 = 0, by1 = 0;
+                    for (int v : q) {
+                        bx0 = std::min(bx0, v % w), bx1 = std::max(bx1, v % w), by0 = std::min(by0, v / w), by1 = std::max(by1, v / w);
+                    }
+                    std::printf("  fragment %zu px at x %d..%d y %d..%d\n", q.size(), bx0, bx1, by0, by1);
+                }
+                ++r.fragments;
+                r.fragmentPx += static_cast<int>(q.size());
+            }
+        }
+    }
     return r;
 }
 
@@ -1411,8 +1478,157 @@ void testFocusGuard() {
     const GuardShot off = guardShot(0.9f, 0.85f, true, 0, 24);
     check(off.err.empty() && off.st.applied && off.st.focusRatio < 0.0f, "focus guard: off when no windows are given");
     const GuardShot flat = guardShot(0.9f, 0.85f, false, 1, 24);
-    std::printf("focus guard, featureless AF region: applied %d, ratio %.3f\n", flat.st.applied ? 1 : 0, static_cast<double>(flat.st.focusRatio));
+    std::printf("focus guard, featureless AF region: applied %d, ratio %.3f, subject tiles %d ratio %.3f cells %d, reason '%s'\n", flat.st.applied ? 1 : 0,
+                static_cast<double>(flat.st.focusRatio), flat.st.subjectTiles, static_cast<double>(flat.st.subjectTileRatio), flat.st.subjectCells,
+                flat.st.reason.c_str());
     check(flat.st.applied && flat.st.focusRatio < 0.0f, "focus guard: a featureless window is not judged");
+}
+
+// B33.5 (a): the dark object with dark shadows behind it (alpha.5's floating chips beside the mouthpiece, specks along
+// the panel): no object-coloured fragment may stay in the background; the thin top stays sharp.
+void testFragments() {
+    gEdgeShadows = true;
+    for (float half : {24.0f, 0.0f}) {
+        const EdgeShot r = edgeShot(half);
+        std::printf("dark object over dark shadows (%s): fragments %d (%d px), fringe px %d outside + %d inside, protrusion edge detail %.3f, "
+                    "halo darkening %.4f, matte fragments dropped %d px / holes filled %d px, %.0f ms (matte %.0f)\n",
+                    half > 0 ? "half res" : "full res", r.fragments, r.fragmentPx, r.fringeOut, r.fringeIn, r.protrusion, r.haloDark, r.st.fragmentPx,
+                    r.st.holePx, r.ms, r.st.matteMs);
+        if (const char* e = std::getenv("EDGE_DUMP")) {
+            // EDGE_DUMP=prefix: the output, the object-free truth and the sharp still (PPM) for inspection
+            const std::string path = std::string(e) + (half > 0 ? "_half.ppm" : "_full.ppm");
+            if (FILE* f = std::fopen(path.c_str(), "wb")) {
+                std::fprintf(f, "P6 %d %d 255\n", kEW, kEH);
+                for (float v : r.out) std::fputc(static_cast<int>(std::min(std::max(v, 0.0f), 1.0f) * 255.0f + 0.5f), f);
+                std::fclose(f);
+            }
+        }
+        check(r.st.applied, "fragments: the render is applied");
+        check(r.fragments == 0, "fragments: no object-coloured component outside the subject");
+        check(r.fringeIn < 100, "fragments: no holes inside the silhouette");
+        check(r.protrusion > 0.8, "fragments: the thin top stays sharp");
+    }
+    gEdgeShadows = false;
+}
+
+// B33.5 (b) and (c): a flat textured subject whose depth carries a +-20 % distance ramp error from top (farther) to
+// bottom (nearer), in front of a textured background [behind] m farther; AF at the centre (subject distance sM).
+struct RampShot {
+    redline::BokehStats st;
+    std::string err;
+    double worstInside = 1e9, meanInside = 0, bgRatio = 0;
+    int tilesInside = 0;
+};
+
+RampShot rampShot(float sM, float behind, double rampErr, float halfAbove) {
+    const float lo = -14, hi = 1;
+    static const std::vector<float> tt = toneTable(512, lo, hi);
+    const redline::BokehTone t = tone(tt, lo, hi);
+    const int w = 1200, h = 900, dw = 224, dh = 168;
+    const double x0 = 0.3 * w, x1 = 0.7 * w, y0 = 0.1 * h, y1 = 0.92 * h;
+    const auto inside = [&](double x, double y) { return x >= x0 && x < x1 && y >= y0 && y < y1; };
+    std::vector<float> img(static_cast<std::size_t>(w) * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            float* o = &img[(static_cast<std::size_t>(y) * w + x) * 3];
+            if (inside(x + 0.5, y + 0.5)) {
+                // printed text on a dark face: thin light strokes on a 7 px / 11 px lattice
+                const bool ink = ((x / 2) % 7 == 0 && (y / 9) % 3 != 2) || ((y / 2) % 11 == 0 && (x / 13) % 2 == 0);
+                const float v = ink ? 0.75f : 0.08f;
+                o[0] = 0.6f * v, o[1] = 0.8f * v, o[2] = v;
+            } else {
+                const float v = static_cast<float>(0.55 + 0.25 * std::sin(x * 0.41) * std::cos(y * 0.37));
+                o[0] = o[1] = o[2] = v;
+            }
+        }
+    const double sBg = sM + behind;
+    std::vector<float> depth(static_cast<std::size_t>(dw) * dh);
+    const double norm = 1.0 / (sM * (1.0 - rampErr)) * 1.05;  // inverse depth 1 at slightly nearer than the nearest
+    for (int y = 0; y < dh; ++y)
+        for (int x = 0; x < dw; ++x) {
+            const double X = (x + 0.5) * w / dw, Y = (y + 0.5) * h / dh;
+            double dist = sBg;
+            if (inside(X, Y)) {
+                const double tt2 = (Y - y0) / (y1 - y0) * 2.0 - 1.0;  // -1 top, 1 bottom
+                dist = sM * (1.0 - rampErr * tt2);                     // top farther, bottom nearer
+            }
+            depth[static_cast<std::size_t>(y) * dw + x] = static_cast<float>((1.0 / dist) / norm);
+        }
+    redline::BokehDepth d;
+    d.depth = depth.data();
+    d.width = dw;
+    d.height = dh;
+    d.confidence = 1.0f;
+    redline::BokehParams p;
+    p.focalMm = 35;
+    p.aperture = 2.8f;
+    p.focusM = sM;
+    p.focusX = 0.5f;
+    p.focusY = static_cast<float>((y0 + y1) / 2 / h);
+    p.phoneN = 13.1f;
+    p.farM = static_cast<float>(sBg);
+    p.focusBandD = sM <= 0.3f ? 0.322f : 0.0f;
+    p.workMax = 512;
+    p.threads = 2;
+    p.matte = true;
+    p.halfAbove = halfAbove;
+    p.guardCount = 1;
+    p.guardX[0] = 0.5f;
+    p.guardY[0] = p.focusY;
+    RampShot r;
+    std::vector<float> out = img;
+    r.err = redline::bokehRenderFloat(out.data(), w, h, static_cast<std::size_t>(w) * 3, t, d, p, r.st);
+    const auto det = [&](const std::vector<float>& a, int tx0, int ty0, int tx1, int ty1) {
+        double sum = 0;
+        for (int y = ty0; y < ty1; ++y)
+            for (int x = tx0; x < tx1; ++x) {
+                const auto L = [&](int xx, int yy) {
+                    const float* q = &a[(static_cast<std::size_t>(yy) * w + xx) * 3];
+                    return 0.299 * q[0] + 0.587 * q[1] + 0.114 * q[2];
+                };
+                const double gx = L(x + 1, y) - L(x - 1, y), gy = L(x, y + 1) - L(x, y - 1);
+                sum += gx * gx + gy * gy;
+            }
+        return sum;
+    };
+    // tiles of 48 px wholly inside the subject (6 px margin): detail kept against the sharp still
+    const int T = 48;
+    double sumR = 0;
+    for (int ty = static_cast<int>(y0) + 6; ty + T <= static_cast<int>(y1) - 6; ty += T)
+        for (int tx = static_cast<int>(x0) + 6; tx + T <= static_cast<int>(x1) - 6; tx += T) {
+            const double a = det(img, tx, ty, tx + T, ty + T), b = det(out, tx, ty, tx + T, ty + T);
+            const double ratio = a > 0 ? b / a : 1.0;
+            r.worstInside = std::min(r.worstInside, ratio);
+            sumR += ratio;
+            ++r.tilesInside;
+        }
+    r.meanInside = sumR / std::max(r.tilesInside, 1);
+    // the background (left strip, away from the subject): detail kept (low = blurred)
+    r.bgRatio = det(out, 20, 100, static_cast<int>(x0) - 80, h - 100) / std::max(det(img, 20, 100, static_cast<int>(x0) - 80, h - 100), 1e-12);
+    return r;
+}
+
+void testWholeSubject() {
+    for (float half : {24.0f, 0.0f}) {
+        const RampShot r = rampShot(0.14f, 0.4f, 0.2, half);
+        std::printf("flat subject, +-20 %% depth ramp (%s): applied %d, subject tiles worst %.3f mean %.3f (%d tiles), background detail %.3f, "
+                    "subject cells %d lowered %d, guard tiles %d ratio %.3f, reason '%s', %.0f ms\n",
+                    half > 0 ? "half res" : "full res", r.st.applied ? 1 : 0, r.worstInside, r.meanInside, r.tilesInside, r.bgRatio, r.st.subjectCells,
+                    r.st.subjectLowered, r.st.subjectTiles, static_cast<double>(r.st.subjectTileRatio), r.st.reason.c_str(), r.st.totalMs);
+        check(r.err.empty() && r.st.applied, "whole subject: the render is applied");
+        check(r.worstInside >= 0.9, "whole subject: every tile inside a flat subject with a depth ramp error stays sharp (>= 0.9)");
+        check(r.bgRatio < 0.3, "whole subject: the background is still blurred");
+    }
+    // (c) moderate separation: the object at 0.35 m, the background 0.2-0.6 m behind it
+    for (float behind : {0.2f, 0.6f}) {
+        const RampShot r = rampShot(0.35f, behind, 0.0, 24.0f);
+        std::printf("moderate separation (object 0.35 m, background %.2f m behind): applied %d, max radius %.1f px, background detail %.3f, "
+                    "subject worst %.3f, reason '%s'\n",
+                    static_cast<double>(behind), r.st.applied ? 1 : 0, static_cast<double>(r.st.maxRadius), r.bgRatio, r.worstInside, r.st.reason.c_str());
+        check(r.err.empty() && r.st.applied, "moderate separation: the render is applied");
+        check(r.bgRatio < 0.6, "moderate separation: the background shows visible blur");
+        check(r.worstInside >= 0.9, "moderate separation: the subject stays sharp");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1432,6 +1648,8 @@ int main(int argc, char** argv) {
     testCloseMatte();
     testDarkObjectEdges();
     testFocusGuard();
+    testFragments();
+    testWholeSubject();
     if (!quick) {
         timing(4000, 2667);
         timing(3000, 2000);

@@ -973,7 +973,8 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
 // upsample + masks, tone invert, occluded fill, linearise, fill, gather, composite, tone re-apply, gain map, write
 // back), threads, worker nice, CPU mask (24 bits), big cores available, front, caller nice, regions, 0; B33.2 (42): render
 // scale, down-sample / matte / up-sample ms, matte rows, big cores spared; B33.3 (44): focus guard ratio, guarded; B33.4 (48): matte colour flips to object / to background, background
-// fill px, radius cells filled. lens (13):
+// fill px, radius cells filled; B33.5 (55): subject cells, cells lowered, subject tile ratio, tiles judged, fragment px dropped,
+// hole px filled, CPU re-pins. lens (13):
 // ..., focus band, matte, halfAbove, spare big cores; B33.3 (20): guard count, guard x0, y0, x1, y1, half side, max loss. nice: the
 // worker pool's nice (-1000: the caller's); bigCores: pin to the cores above the little cluster. Returns null when
 // rendered, "skip: <reason>" when gated (the still untouched), else the error.
@@ -990,7 +991,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     if (gain != nullptr && (gainW < 1 || gainH < 1 || gn.size() < gainW * gainH)) return env->NewStringUTF("gain map mis-sized");
     if (gainOut != nullptr && (gain == nullptr || env->GetArrayLength(gainOut) < gainW * gainH)) return env->NewStringUTF("gain out mis-sized");
     std::vector<float> gOut(gainOut != nullptr ? static_cast<std::size_t>(gainW) * static_cast<std::size_t>(gainH) : 0);
-    if (stats == nullptr || env->GetArrayLength(stats) < 48) return env->NewStringUTF("stats needs 48 floats");
+    if (stats == nullptr || env->GetArrayLength(stats) < 55) return env->NewStringUTF("stats needs 55 floats");
     AndroidBitmapInfo info{};
     if (bitmap == nullptr || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
         info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
@@ -1057,7 +1058,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
     AndroidBitmap_unlockPixels(env, bitmap);
     if (!err.empty()) return env->NewStringUTF(err.c_str());
     if (gainOut != nullptr && st.applied) env->SetFloatArrayRegion(gainOut, 0, static_cast<jsize>(gOut.size()), gOut.data());
-    const jfloat v[48] = {st.applied ? 1.0f : 0.0f, st.maxRadius, st.capRadius, st.rFocus, st.rBg, st.scale, st.phoneFactor,
+    const jfloat v[55] = {st.applied ? 1.0f : 0.0f, st.maxRadius, st.capRadius, st.rFocus, st.rBg, st.scale, st.phoneFactor,
                           static_cast<jfloat>(st.kmax), static_cast<jfloat>(st.layers), st.onPerson ? 1.0f : 0.0f, st.ca ? 1.0f : 0.0f,
                           static_cast<jfloat>(st.mapMs), static_cast<jfloat>(st.levelsMs), static_cast<jfloat>(st.bandsMs),
                           static_cast<jfloat>(st.totalMs), static_cast<jfloat>(st.peakBytes / 1e6),
@@ -1076,8 +1077,13 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_redline_camera_nativebridge_Redlin
                           st.focusRatio, st.focusGuarded ? 1.0f : 0.0f,
                           // B33.4: the colour matte's flips (render px), the background fill's px and radius cells
                           static_cast<jfloat>(st.matteToFg), static_cast<jfloat>(st.matteToBg), static_cast<jfloat>(st.bgFilledPx),
-                          static_cast<jfloat>(st.mapFilledCells)};
-    env->SetFloatArrayRegion(stats, 0, 48, v);
+                          static_cast<jfloat>(st.mapFilledCells),
+                          // B33.5: the subject (cells in focus, cells lowered), its tile guard (worst ratio, tiles judged),
+                          // matte fragments dropped and holes filled (full-res px), CPU re-pins
+                          static_cast<jfloat>(st.subjectCells), static_cast<jfloat>(st.subjectLowered), st.subjectTileRatio,
+                          static_cast<jfloat>(st.subjectTiles), static_cast<jfloat>(st.fragmentPx), static_cast<jfloat>(st.holePx),
+                          static_cast<jfloat>(st.cpuRepins)};
+    env->SetFloatArrayRegion(stats, 0, 55, v);
     if (!st.applied) return env->NewStringUTF(("skip: " + st.reason).c_str());
     return nullptr;
 }

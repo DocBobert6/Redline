@@ -41,6 +41,9 @@ import java.util.concurrent.atomic.AtomicInteger
  * else at [WorkerGovernor.IDLE_NICE] with [MAX_THREADS]; its workers are pinned to the cores above the little cluster.
  * Queued shots beyond the first keep their pixels in an app-private spill file instead of memory.
  *
+ * B33.5: a full queue no longer drops a shot: past [DofReport.QUEUE_CAPACITY] it waits as a spill file (up to
+ * [DofReport.QUEUE_BACKLOG] in flight, and only while the cache has room), so every kept shot gets its DOF.
+ *
  * B33.1: the queue is a three-lane pipeline in shutter order: depth ([prepare]: the model on the GPU, the focus point;
  * it does not wait for an idle capture pipeline) -> bokeh ([render], the CPU part, which waits for it) -> replace. The
  * next shot's depth runs while the current one's bokeh does (at most one prepared shot waits for the bokeh lane), and
@@ -184,16 +187,23 @@ class DofStage(context: Context, val depth: DepthService) {
 
     /**
      * B31.1: hands a saved shot to the background queue. True: the job owns [Job.request]'s still from now on. False:
-     * the queue is full ([DofReport.QUEUE_CAPACITY] waiting) or DOF is off; the shot stays sharp (recorded) and the
-     * caller keeps the still. Never blocks on DOF work.
+     * DOF is off, or (B33.5) the backlog is full ([DofReport.QUEUE_BACKLOG] in flight) or the spill file would not fit
+     * in the cache; the shot stays sharp (recorded) and the caller keeps the still. Never blocks on DOF work.
+     *
+     * B33.5: a shot past [DofReport.QUEUE_CAPACITY] is no longer dropped (alpha.5 left 5 of 11 shots sharp with "DOF
+     * queue full (4 in flight)"): it waits like any other, its pixels in a spill file, and its photo is replaced when
+     * its turn comes.
      */
     fun enqueue(job: Job): Boolean {
         if (!enabled) return false
+        val room = roomForSpill(job)
         val depthNow: Int
         val spill: Boolean
+        val past: Boolean
         synchronized(queueLock) {
             spill = count.inFlight > 0
-            if (count.accept()) {
+            past = count.inFlight >= count.capacity
+            if (count.accept(room)) {
                 waiting.addLast(job)
                 depthNow = count.inFlight
             } else {
@@ -201,15 +211,23 @@ class DofStage(context: Context, val depth: DepthService) {
             }
         }
         if (depthNow < 0) {
-            skip(job.request, "${DofReport.SKIP_QUEUE_FULL} (${DofReport.QUEUE_CAPACITY} in flight)", queued = false)
+            skip(job.request, DofReport.queueFullReason(queueDepth, room), queued = false)
             update { it.overflowed() }
             return false
         }
         if (spill) spillAsync(job)
-        update { it.enqueued(depthNow) }
+        update { it.enqueued(depthNow, spilledNow = past) }
         depthLane.execute { depthOne() }
         return true
     }
+
+    // B33.5: the cache has room for this shot's spill file and the reserve
+    private fun roomForSpill(job: Job): Boolean = runCatching {
+        spillDir.mkdirs()
+        val need = job.w.toLong() * job.h * 4 + DofReport.SPILL_RESERVE_BYTES
+        val free = (if (spillDir.exists()) spillDir else app.cacheDir).usableSpace
+        free <= 0L || free >= need
+    }.getOrDefault(true)
 
     /** B31.1: records a shot that gets no DOF (sharp) with [reason]. */
     fun skip(r: Request, reason: String, queued: Boolean = false, sharpSaveMs: Long? = null) {
@@ -690,11 +708,24 @@ class DofStage(context: Context, val depth: DepthService) {
                         "to_object" to res.matteToObject,
                         "to_background" to res.matteToBackground,
                         "fill_px" to res.backgroundFillPx,
-                        "radius_cells" to res.radiusFillCells
+                        "radius_cells" to res.radiusFillCells,
+                        "fragments_dropped_px" to res.fragmentPx,
+                        "holes_filled_px" to res.holePx
                     )
                 } else {
                     null
-                }
+                },
+                subject = if (res.applied || res.focusGuarded) {
+                    linkedMapOf(
+                        "cells" to res.subjectCells,
+                        "lowered_cells" to res.subjectLowered,
+                        "tile_ratio" to res.subjectTileRatio?.let { Math.round(it * 1000.0) / 1000.0 },
+                        "tiles" to res.subjectTiles
+                    )
+                } else {
+                    null
+                },
+                cpuRepins = if (res.applied || res.focusGuarded) res.cpuRepins else null
             )
             return Outcome(shot, hdr, depthHandled = true, windowOpen = true)
         } catch (t: Throwable) {
